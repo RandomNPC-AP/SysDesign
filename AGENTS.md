@@ -398,5 +398,5 @@ function SelectInput<T extends string>(props: {
 ## Persistence
 
 Everything goes through `usePersistentState` in `src/lib/storage.ts`; never call `localStorage` directly.
-Keys are prefixed `sdlab:`. Current keys: `progress:v1`, `critique:<key>`, `exercise:<id>`, `tab:<key>`.
+Keys are prefixed `sdlab:`. Current keys: `progress:v1`, `critique:<key>`, `exercise:<id>`, `tab:<key>`, `sidebar:hidden`.
 If you change a stored shape incompatibly, bump the key's version suffix rather than migrating.

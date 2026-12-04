@@ -1,23 +1,60 @@
 import { useState } from 'react';
 import { Link, NavLink } from 'react-router-dom';
-import { Check, ChevronRight, FlaskConical, Map as MapIcon } from 'lucide-react';
+import { Check, ChevronRight, FlaskConical, Map as MapIcon, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { books, chaptersForBook } from '@/chapters/registry';
+import { usePersistentState } from '@/lib/storage';
 import { useProgress } from '@/lib/progress';
 import { cn } from '@/lib/cn';
 
 export function Sidebar() {
   const { isComplete, toggle } = useProgress();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [hidden, setHidden] = usePersistentState('sidebar:hidden', false);
+
+  if (hidden) {
+    return (
+      <aside className="flex w-10 shrink-0 flex-col items-center gap-1 border-r border-zinc-800 bg-zinc-950 py-2">
+        <button
+          type="button"
+          onClick={() => setHidden(false)}
+          aria-label="Expand sidebar"
+          title="Expand sidebar"
+          className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <PanelLeftOpen className="size-4" />
+        </button>
+        <Link
+          to="/"
+          aria-label="Roadmap / Overview"
+          title="Roadmap / Overview"
+          className="grid size-7 place-items-center rounded text-sky-400 hover:bg-zinc-900"
+        >
+          <FlaskConical className="size-4" />
+        </Link>
+      </aside>
+    );
+  }
 
   return (
     <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950">
-      <Link
-        to="/"
-        className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3 text-sm font-semibold text-zinc-100 hover:bg-zinc-900"
-      >
-        <FlaskConical className="size-4 text-sky-400" />
-        System Design Lab
-      </Link>
+      <div className="flex items-center border-b border-zinc-800">
+        <Link
+          to="/"
+          className="flex min-w-0 flex-1 items-center gap-2 px-4 py-3 text-sm font-semibold text-zinc-100 hover:bg-zinc-900"
+        >
+          <FlaskConical className="size-4 shrink-0 text-sky-400" />
+          <span className="truncate">System Design Lab</span>
+        </Link>
+        <button
+          type="button"
+          onClick={() => setHidden(true)}
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar"
+          className="mr-2 grid size-7 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <PanelLeftClose className="size-4" />
+        </button>
+      </div>
 
       <nav className="flex-1 overflow-y-auto px-2 py-3">
         <NavLink
