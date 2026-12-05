@@ -151,6 +151,15 @@ export const chapters: ChapterMeta[] = [
     load: () => import('./mastery/12-video-streaming'),
   },
   {
+    id: 'mastery-13-storage-engines',
+    book: 'mastery',
+    number: 13,
+    title: 'Storage Engines: LSM vs B-Tree, WAL, Compaction',
+    summary: 'Read, write and space amplification for your workload: what compaction debt, non-HOT updates, tombstones and fsync policy do to p99 and data loss.',
+    tags: ['storage engines', 'lsm', 'b-tree', 'compaction', 'wal', 'write stalls', 'tombstones', 'fsync', 'checkpoints'],
+    load: () => import('./mastery/13-storage-engines'),
+  },
+  {
     id: 'mastery-23-overload-control',
     book: 'mastery',
     number: 23,
