@@ -48,11 +48,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Provisioned throughput was originally divided evenly across partitions, so a skewed table throttled at a
-        fraction of its provisioned total; burst, adaptive capacity, split-for-heat and global admission control fixed
-        most of it (ATC’22). Split-for-heat declines to split a monotonically increasing sort key (“line of heat”).
-        LSIs block item-collection splitting. A throttled GSI back-pressures writes to the base table, and every base
-        write that changes an indexed attribute is billed again on the GSI.
+        Provisioned throughput (Read/Write Capacity Units — RCU/WCU) was originally divided evenly across partitions,
+        so a skewed table throttled at a fraction of what customers paid for. Bursting, adaptive capacity,
+        split-for-heat, and global admission control (which decouples table-level rate limits from partition placement)
+        fixed most of this (ATC’22). Split-for-heat still declines to split a monotonically increasing sort key (“line
+        of heat”) because new timestamps keep piling onto the newest split. Local Secondary Indexes (LSIs) prevent
+        splitting an item collection past 10 GB. A throttled Global Secondary Index (GSI) back-pressures (slows down or
+        rejects) writes to the base table, and every base write changing an indexed attribute is billed again on the
+        GSI.
       </>
     ),
   },
@@ -72,9 +75,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Postgres-compatible sharding with a router tier; choose sharded vs reference vs collocated tables per access
-        pattern. A shard key that isn’t in a query turns it into a router-level fan-out. Newer service: verify current
-        limits and region availability.
+        Postgres-compatible sharding fronted by a router tier. You choose per table whether it is sharded, a{' '}
+        <em>reference table</em> (small lookup data copied to every shard for local joins), or <em>collocated</em>{' '}
+        (sharing the same shard key so related tables stay on the same shard). Any query missing the shard key turns
+        into a router-level scatter-gather fan-out. Newer service: verify current limits and region availability.
       </>
     ),
   },
@@ -94,9 +98,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        On-demand mode adds shards, but one hot partition key is still capped at a single shard’s 1 MB/s / 1,000
-        rec/s. Resharding (split/merge) creates parent/child shards; consumers must drain parents first to keep per-key
-        order.
+        On-demand mode automatically adds shards for aggregate traffic, but a single hot partition key is still capped
+        at one shard’s 1 MB/s or 1,000 records/s ceiling. Resharding (split/merge) creates parent and child shards;
+        consumers must finish draining the parent shard before reading its children so records for the same key stay
+        strictly in order.
       </>
     ),
   },
@@ -116,10 +121,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Partition key is immutable; changing it means copying the container. Provisioned RU/s is spread evenly across
-        physical partitions, so the hot logical partition gets <code>total / physicalPartitions</code> (max 10,000
-        RU/s). Hierarchical keys (e.g. <code>/tenantId/userId/id</code>) let one tenant exceed 20 GB but can’t be added
-        to an existing container.
+        The partition key is immutable — changing it later requires copying the entire container. Provisioned throughput
+        (Request Units/sec, <code>RU/s</code>) is divided evenly across physical partitions, so one hot logical
+        partition only gets <code>total / physicalPartitions</code> (capped at 10,000 RU/s). Hierarchical keys (e.g.{' '}
+        <code>/tenantId/userId/id</code>) let a single whale tenant exceed the 20 GB logical-partition cap while
+        keeping tenant queries scoped, but they cannot be retrofitted onto an existing container.
       </>
     ),
   },
@@ -139,9 +145,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Successor to Azure Cosmos DB for PostgreSQL (new deployments blocked; retirement March 31, 2029). Citus default
-        32 shards per distributed table (<code>citus.shard_count</code>); the shard rebalancer moves shards, never
-        re-hashes. Pick the distribution column so joins are co-located; a cross-tenant join pays a network shuffle.
+        Successor to Azure Cosmos DB for PostgreSQL (new deployments blocked; retirement March 31, 2029). Citus creates
+        32 logical shards per distributed table by default (<code>citus.shard_count</code>); the rebalancer moves whole
+        shards to new workers without re-hashing keys. Pick the distribution column so frequent joins are co-located on
+        the same shard — joining across different distribution columns forces workers to shuffle rows over the network.
       </>
     ),
   },
@@ -161,8 +168,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Shard map manager + data-dependent routing in the client library; split/merge is a separate tool you operate.
-        The shard map is a dependency in every request path: cache it and version it.
+        Provides a shard-map manager plus data-dependent routing in the client library, mapping each key or key range
+        (“shardlet”) to a database; split/merge is a separate tool you operate yourself. Because every request consults
+        the shard map, treat it as a tier-0 dependency: cache it locally and version it so stale clients recover
+        cleanly.
       </>
     ),
   },
@@ -182,9 +191,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Auto-splits by size and load, but a monotonically increasing primary key (timestamp, sequence) always writes the
-        last split; use UUIDv4, bit-reversed sequences or a hash prefix. Interleaved tables co-locate parent and
-        children (cheap joins) and make a whale parent a whale split. Use Key Visualizer to find hot ranges.
+        Auto-splits key ranges by both size and load, but a monotonically increasing primary key (timestamp or sequence)
+        always appends to the last split; avoid that with UUIDv4, a hash prefix, or <em>bit-reversed sequences</em>{' '}
+        (reversing the binary bits of 1, 2, 3… scatters consecutive IDs evenly across the keyspace).{' '}
+        <em>Interleaved tables</em> store child rows physically next to their parent row (making parent-child joins
+        fast), which also means a giant parent creates a giant split. Use Key Visualizer to spot hot key ranges.
       </>
     ),
   },
@@ -204,8 +215,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Row-key design <em>is</em> the partitioning design. Reverse domain + field promotion, never leading timestamps.
-        Tablets rebalance automatically but can’t help a single hot row.
+        Row-key design <em>is</em> the partitioning design because Bigtable sorts rows alphabetically/by bytes into
+        contiguous tablets. Use reverse domain names (e.g. <code>com.example.shop#user</code>) and promote high-variance
+        fields to the front — never lead with a raw timestamp, which pins all writes onto one tablet. Tablets split and
+        rebalance automatically, but cannot divide a single hot row.
       </>
     ),
   },
@@ -225,8 +238,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Sequential document IDs or indexed timestamp fields create hotspots; ramp new collections with “500/50/5”
-        (start at 500 ops/s, +50% every 5 minutes). Exempt monotonic fields from indexing when you don’t query them.
+        Sequential document IDs or indexed timestamp fields concentrate writes on the newest index range. Because
+        Firestore splits hot ranges reactively, ramp traffic to a new collection using the “500/50/5” rule (start at
+        500 ops/s and increase by at most 50% every 5 minutes) so splits keep pace. Explicitly exempt monotonic fields
+        from automatic indexing when you don’t query on them.
       </>
     ),
   },
@@ -246,10 +261,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Resharding is VReplication (copy + catch-up + <code>SwitchTraffic</code>), online but measured in hours to days
-        for large shards. Lookup vindexes are a global secondary index you pay for on every write. Shard ranges are
-        keyspace-ID ranges, so you can split <code>-80</code> into <code>-40,40-80</code> without touching other
-        shards.
+        A <em>vindex</em> (virtual index) maps a column like <code>user_id</code> to a hex keyspace ID, and shards own
+        hex ranges (e.g. <code>-80</code> = lower half <code>0x00..0x7F</code>, <code>80-</code> = upper half), so you
+        can split <code>-80</code> into <code>-40,40-80</code> without touching other shards. Online resharding uses
+        VReplication (bulk copy + binlog catch-up + <code>SwitchTraffic</code>), which stays live but takes hours to
+        days on multi-TB shards. Lookup vindexes act like a global secondary index maintained synchronously on write.
       </>
     ),
   },
@@ -269,8 +285,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Ranges split at 512 MiB or by load (<code>kv.range_split.by_load</code>). Sequential primary keys concentrate
-        writes on one range; hash-sharded indexes spread them at the cost of range-scan fan-out across buckets.
+        Each 512 MiB key range is served by one <em>leaseholder</em> replica and splits automatically by size or load (
+        <code>kv.range_split.by_load</code>). Sequential primary keys still funnel all writes onto the last range’s
+        leaseholder; <em>hash-sharded indexes</em> fix this by automatically prefixing keys with a small hash bucket so
+        writes spread out, at the cost of fanning range scans across those buckets.
       </>
     ),
   },
@@ -290,9 +308,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A low-cardinality or monotonic shard key produces jumbo chunks or a hot last chunk.{' '}
-        <code>reshardCollection</code> (5.0+) is online but needs spare storage and I/O roughly proportional to the
-        collection. Queries without the shard key scatter to every shard.
+        A low-cardinality shard key (like <code>country</code>) packs too many documents onto one value, creating a
+        “jumbo chunk” past 128 MB that the balancer cannot split or move; a monotonic shard key creates a hot last
+        chunk. <code>reshardCollection</code> (5.0+) changes the shard key online, but needs spare disk and I/O roughly
+        equal to the collection size. Any query omitting the shard key scatters to every shard.
       </>
     ),
   },
@@ -312,9 +331,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Primary shard count is fixed at index creation; <code>_split</code> needs a read-only index and a multiplier of
-        the original count. Custom <code>_routing</code> (e.g. by tenant) is a whale-tenant hotspot waiting to happen.
-        Too many small shards waste heap; plan with index rollover instead.
+        Primary shard count is locked when an index is created; <code>_split</code> requires making the index read-only
+        and multiplying by an integer factor of the original count. Custom <code>_routing</code> (e.g. by tenant) lets
+        queries hit one shard, but invites whale-tenant hotspots. Instead of resharding in place, rotate to fresh
+        time-based indexes (<em>index rollover</em>) once shards hit 10–50 GB — too many tiny shards waste JVM heap.
       </>
     ),
   },
@@ -334,8 +354,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Partitions can only be increased, and increasing them remaps <code>hash(key) % P</code>, breaking per-key
-        ordering across the change: the mod-N problem in a streaming system. Over-provision P at topic creation.
+        Partitions can only be increased, never decreased — and raising the partition count changes{' '}
+        <code>hash(key) % P</code> immediately. Older events for <code>user_42</code> stay on the old partition while
+        new events land on a different partition, breaking per-key ordering across the change (the classic mod-N
+        problem in streaming). Over-provision partition count P when creating the topic.
       </>
     ),
   },
@@ -355,9 +377,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        16,384 fixed slots is the “fixed logical partitions” pattern. Hash tags (<code>{'{user42}'}:cart</code>) enable
-        multi-key ops but can concentrate a slot. Slot migration redirects clients with MOVED/ASK; a multi-MB “big key”
-        stalls migration and the single-threaded node.
+        16,384 fixed hash slots is the textbook “fixed logical partitions” pattern: resharding moves whole slots
+        between nodes without re-hashing keys. Putting braces around part of a key (<em>hash tags</em>, e.g.{' '}
+        <code>{'{user42}'}:cart</code> and <code>{'{user42}'}:profile</code>) forces Redis to hash only the braced
+        substring so related keys land in the same slot for multi-key commands — but overusing tags creates hot slots.
+        During slot migration, nodes return <code>MOVED</code>/<code>ASK</code> redirects to stale clients; a single
+        multi-MB “big key” blocks both migration and Redis’s single-threaded event loop.
       </>
     ),
   },
@@ -379,34 +404,36 @@ export const aiRows: AiRow[] = [
   {
     concept: 'Vector index sharding',
     where:
-      'Sharding by document id (random) makes every ANN query fan out to all shards and merge top-k (scatter-gather tail). Sharding by IVF cluster/centroid keeps queries to nprobe shards.',
+      'Sharding by document id (random) forces every Approximate Nearest Neighbor (ANN) vector search to fan out to all shards and merge top-k results (scatter-gather tail latency). Sharding by IVF cluster/centroid groups similar vectors together so each query only probes the closest nprobe shards.',
     gotcha:
-      'Centroid sharding inherits skew: popular centroids become hot partitions. Multi-tenant vector stores (namespaces per tenant) have the whale-tenant problem exactly.',
+      'Centroid sharding inherits popularity skew: dense or popular topic clusters become hot partitions. Multi-tenant vector stores (one namespace per tenant) hit the exact same whale-tenant problem as sharded SQL.',
   },
   {
     concept: 'Inference routing with KV-cache affinity',
     where:
-      'Prefix-aware routers hash the prompt prefix (system prompt, conversation id) to a replica so the KV cache is reused. This is consistent hashing.',
+      'LLM inference caches the attention key/value (KV) tensors of already-processed prompt prefixes on GPU memory. Prefix-aware routers hash the prompt prefix (system prompt or conversation id) to the same replica to reuse that KV cache — textbook consistent hashing.',
     gotcha:
-      'A shared system prompt is a celebrity key. Production routers balance cache-hit rate against load with a bound: the bounded-loads idea from the reading room.',
+      'A shared system prompt used by every user acts like a celebrity key pinning one GPU replica. Production routers balance cache-hit rate against GPU queue depth using a load cap — the bounded-loads idea from the reading room.',
   },
   {
     concept: 'Mixture-of-Experts expert parallelism',
-    where: 'Experts are partitions and the gating network is the placement function.',
+    where:
+      'In MoE models, each expert sub-network is a partition and the learned gating network is the placement function deciding which expert processes each token.',
     gotcha:
-      'Token-routing skew is a hot partition; the “capacity factor” is the per-partition ceiling (overflow tokens get dropped or rerouted), and the auxiliary load-balancing loss is a learned form of salting.',
+      'Token-routing skew creates a hot expert partition; the “capacity factor” acts as the per-partition ceiling (overflow tokens get dropped or rerouted), and the auxiliary load-balancing training loss is a learned form of salting.',
   },
   {
     concept: 'Embedding tables in recommenders',
     where:
-      'Row-wise vs table-wise sharding of billion-row embedding tables (e.g. TorchRec) is the hash-vs-entity choice.',
-    gotcha: 'Power-law ID popularity creates hot rows that are replicated or cached rather than split.',
+      'Splitting billion-row user/item embedding tables across GPUs (row-wise vs. table-wise sharding in frameworks like TorchRec) mirrors the hash-vs-entity placement decision.',
+    gotcha:
+      'Power-law item popularity creates hot embedding rows that saturate one GPU’s bandwidth; systems replicate or cache the hottest rows rather than trying to split a single row.',
   },
   {
     concept: 'Per-tenant LLM gateways',
-    where: 'Quota and usage counters keyed by tenant.',
+    where: 'Token-budget, quota, and usage counters keyed by tenant_id.',
     gotcha:
-      'They are hot keys for the largest customers; sharded counters with periodic rollup are the standard fix (and set up the rate-limiter discussion in M24).',
+      'Enterprise customers generate hot-key write contention on their quota counter; sharded/salted sub-counters with periodic rollups are the standard fix (setting up the rate-limiter discussion in M24).',
   },
 ];
 
@@ -524,17 +551,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Rebalancing',
     comment: (
       <>
-        <code>crc32(post_id) % 16</code> ties placement to the host count. Going 16 → 24 keeps only keys where{' '}
-        <code>h mod 16 = h mod 24</code>, which is one third of them, so ~67% of 12+ TB moves at once while serving
-        traffic, and “re-run the backfill” means every host is both sending and receiving. It also means you can never
-        add a single host: every resize is a full reshuffle.
+        <code>crc32(post_id) % 16</code> bakes the physical host count into every row’s location. Going 16 → 24 keeps
+        only keys where <code>h mod 16 = h mod 24</code> (remainders 0–15 out of every 48, i.e. one third), so ~67% of
+        12+ TB has to move at once while serving live traffic, and “re-run the backfill” means every host is both
+        sending and receiving. You also can’t add a single host incrementally — every resize becomes an all-fleet
+        reshuffle.
       </>
     ),
     fix: (
       <>
-        Hash into a fixed number of logical shards chosen once (e.g. 4,096, or 480 like Notion for divisibility), and
-        keep a versioned <code>logical → physical</code> map in config. Growth then moves whole logical shards (≈1/N’ of
-        data), throttled per stream, and routers pick up the new map epoch.
+        Hash into a fixed number of logical shards chosen once (e.g. 4,096, or 480 like Notion for clean divisibility),
+        and store a versioned <code>logical → physical</code> routing map in config. Growing the fleet then moves whole
+        logical shards (≈1/N′ of data), throttled per stream, while routers roll forward to the new map version
+        (epoch).
       </>
     ),
   },
@@ -545,18 +574,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Hot keys',
     comment: (
       <>
-        Spreading posts across shards balances <em>posts</em>, not <em>reactions</em>. A creator post with 50k
-        reactions/s puts 50k row-lock-serialized updates/s on one row on one host. Postgres will queue on that row’s lock
-        long before the host’s 20k writes/s budget, and the insert transaction holds the lock, so reaction inserts for
-        that post stall too. No amount of resharding moves a single row.
+        Hashing by <code>post_id</code> balances <em>posts</em> across shards, not <em>reactions</em>. A viral post
+        getting 50k reactions/s sends 50k updates/s to one single <code>reaction_counts</code> row on one Postgres host.
+        Because Postgres takes a row lock during an <code>UPDATE</code>, all 50k transactions line up single-file on
+        that one lock long before the host’s 20k writes/s budget — and since the counter increment runs inside the same
+        transaction as the reaction insert, reaction inserts stall too. Adding more shards never moves a single row.
       </>
     ),
     fix: (
       <>
-        Write-salt the counter into k sub-rows (<code>post_id, bucket</code>) chosen by <code>hash(user_id) % k</code>{' '}
-        and sum on read (k chosen per post once it crosses a hot threshold detected by sampled top-k), or append
-        reactions and roll counts up asynchronously. Serve the read side of counts from cache (M03), since salting
-        multiplies reads by k.
+        Write-salt the counter into k sub-rows (<code>post_id, bucket</code>) picked via{' '}
+        <code>hash(user_id) % k</code> and sum them on read — enabling salting per post only once lightweight router
+        sampling (sampled top-k) flags it as hot — or append reactions and roll counts up asynchronously. Serve feed
+        count reads from cache (M03), since salting multiplies database reads by k.
       </>
     ),
   },
@@ -567,16 +597,18 @@ export const flaws: DesignFlaw[] = [
     category: 'Key design',
     comment: (
       <>
-        Bigtable sorts rows lexicographically. A key starting with <code>yyyyMMddHH</code> sends every write in the
-        current hour to the tablet holding the newest range. Tablet splitting chases the hot spot but can’t spread it,
-        so ingest is capped at one node, and the “contiguous scan per hour” you optimised for is the exact cause.
+        Bigtable sorts rows lexicographically (like words in a dictionary), so <code>2026120514...</code> always sorts
+        after <code>2026120513...</code>. Leading the key with <code>yyyyMMddHH</code> sends 100% of writes in the
+        current hour to the single tablet holding the newest range. Auto-splitting chases the tail but can’t spread an
+        append-only stream, capping ingest at one node — the “contiguous scan per hour” you optimized for is the exact
+        cause of the bottleneck.
       </>
     ),
     fix: (
       <>
-        Lead with a well-distributed field (<code>post_id#yyyyMMddHH</code>, or a small hash-bucket prefix{' '}
-        <code>bucket(0..63)#yyyyMMddHH#...</code>). Hourly jobs then scan 64 ranges in parallel: a cost you pay in the
-        batch job, not in the ingest path.
+        Lead with a well-distributed prefix (<code>post_id#yyyyMMddHH</code>, or a small hash bucket{' '}
+        <code>bucket(0..63)#yyyyMMddHH#...</code>). Hourly batch jobs then scan 64 ranges in parallel — moving the
+        fan-out cost to an offline analytics job instead of breaking live ingest.
       </>
     ),
   },
@@ -587,20 +619,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Secondary indexes',
     comment: (
       <>
-        A global index is another partitioned table keyed by <code>creator_id</code>. Creators follow a power law, so
-        the top creator’s index partition takes every reaction to every one of their posts: the hot partition you
-        avoided in the base table comes back here. In managed stores (DynamoDB GSIs) a throttled index also
-        back-pressures base-table writes. On top of that the index is asynchronous, and payouts read it at 00:00 UTC
-        with no completeness check, so the last minutes of the month (exactly when the index lags most under load) are
-        under-paid.
+        A global secondary index is its own partitioned table keyed by <code>creator_id</code>. Because creator
+        popularity follows a power law, the top creator’s index partition receives every reaction across all of their
+        posts — recreating the hot-partition bottleneck you avoided in the base table (and in DynamoDB, a throttled GSI
+        back-pressures base-table writes). Worse, the index updates asynchronously and payouts read it right at 00:00
+        UTC with no completeness barrier, so events from the final minutes of the month (when lag spikes highest) get
+        missed and creators are under-paid.
       </>
     ),
     fix: (
       <>
         Build creator totals as a separate aggregate keyed by <code>(creator_id, bucket)</code> with salting for top
-        creators, and compute payouts from a closed period whose input watermark is confirmed past the cutoff (CDC
-        position ≥ the month-end LSN on every shard), reconciled against base-table counts. The dashboard can stay
-        approximate; money can’t.
+        creators, and run payouts only after confirming every shard’s Change Data Capture (CDC) stream has delivered
+        every commit past the month-end log position (LSN watermark), reconciled against base-table counts. The
+        dashboard can stay approximate; money can’t.
       </>
     ),
   },
@@ -670,27 +702,28 @@ export const estimate: EstimationExercise = {
         Storage: <code>12 TB / 1 TB = 12</code> shards.
       </li>
       <li>
-        Throughput: usable per shard <code>12,000 × 0.6 = 7,200</code>/s; <code>150,000 / 7,200 = 20.8</code> →{' '}
-        <strong>21</strong> shards. Throughput, not storage, sets the count: <code>max(12, 21) = 21</code>.
+        Throughput: usable capacity per shard at 60% target is <code>12,000 × 0.6 = 7,200</code>/s;{' '}
+        <code>150,000 / 7,200 = 20.8</code> → <strong>21</strong> shards. Throughput, not storage, drives the count:{' '}
+        <code>max(12, 21) = 21</code>.
       </li>
       <li>
         Whale: <code>0.09 × 150,000 = 13,500</code>/s; <code>13,500 / 7,200 = 1.875</code> → <strong>2</strong>{' '}
-        sub-partitions (key <code>merchant_id, hash(order_id) % 2</code>). Say what breaks: per-merchant transactions
-        now span two shards, and “all orders for merchant X” is a 2-way gather.
+        sub-partitions (key <code>merchant_id, hash(order_id) % 2</code>). Call out what breaks: per-merchant
+        transactions now span two shards, and “all orders for merchant X” becomes a 2-way scatter-gather.
       </li>
       <li>
-        mod-N resize: kept ≈ <code>1/22</code>, moved ≈ <code>21/22 = 95.5%</code> of 12 TB ≈ <strong>11.5 TB</strong>,
-        touching all 22 nodes.
+        mod-N resize: only keys where <code>h % 21 = h % 22</code> stay put (≈ <code>1/22</code>), so ≈{' '}
+        <code>21/22 = 95.5%</code> of 12 TB ≈ <strong>11.5 TB</strong> moves, touching all 22 nodes.
       </li>
       <li>
         Fixed logical partitions (e.g. 1,024 → ~46 per node): moved ≈ <code>1/22 × 12 TB = 0.545 TB = 545 GB</code>;{' '}
-        <code>545 / 0.2 GB/s = 2,727 s ≈</code> <strong>45 min</strong>, bounded by the one receiving node. Say what
-        you’d trade: raise the throttle and the touched shards’ p99 rises (migration tax).
+        <code>545 / 0.2 GB/s = 2,727 s ≈</code> <strong>45 min</strong>, bounded by the single receiving node’s 200
+        MB/s ingest limit. Name the trade-off: raising the throttle finishes faster but steals CPU/IO from live traffic
+        (migration tax), pushing up p99 latency.
       </li>
       <li>
-        Staff sanity check: 1,024 logical partitions ÷ 21 nodes leaves headroom to ~100 nodes before partitions get too
-        coarse, and each logical partition is ≈12 GB at the 2-year mark, which is small enough to move in about a
-        minute.
+        Staff sanity check: 1,024 logical partitions ÷ 21 nodes leaves headroom to scale to ~100 nodes before partitions
+        get too coarse, and each logical partition is ≈12 GB at year 2 — small enough to migrate in about a minute.
       </li>
     </ol>
   ),
@@ -712,26 +745,26 @@ export const drills: DefendExercise[] = [
         criterion: 'Diagnosis',
         midLevel: '“Yes, add shards / use consistent hashing.”',
         signal:
-          'One key’s load is independent of shard count; the shard holding it is the ceiling (DynamoDB: ≈1,000 WCU per partition, split-for-heat can’t divide an item).',
+          'One key’s load is independent of shard count; the single shard holding it is the ceiling (e.g. DynamoDB caps one partition at ≈1,000 WCU, and split-for-heat isolates an item but can never divide it).',
         redFlag: '“Consistent hashing solves hot keys.”',
       },
       {
         criterion: 'Write path',
         midLevel: 'Bigger instance for that shard.',
         signal:
-          'Salted counter: k sub-keys by hash(user_id) % k, k chosen per key from sampled top-k detection, async rollup; idempotent per (post, user) so salting doesn’t double-count.',
+          'Write-salted counter: spread likes across k sub-keys via hash(user_id) % k (enabling k only for hot keys detected by router sampling), roll up asynchronously, and deduplicate by (post, user) so retries don’t double-count.',
       },
       {
         criterion: 'Read path',
         midLevel: 'Salt reads too.',
         signal:
-          'Salting multiplies reads by k; serve counts from cache / replicas (M03, B2), accept staleness of ~seconds for a like count.',
+          'Salting multiplies database reads by k; serve like counts from a cache tier with request coalescing (merging concurrent misses into one backend fetch) or read replicas (M03, B2), accepting ~1 s staleness.',
       },
       {
         criterion: 'Detection & ops',
         midLevel: '—',
         signal:
-          'Continuous hot-key detection (sampled top-k / count-min sketch on the router), per-key mitigation, and alerts on max/mean shard load, not average.',
+          'Continuous hot-key detection on the router (sampled top-k or count-min sketch — a tiny probabilistic frequency tracker), per-key mitigation, and alerts on max/mean shard load instead of cluster average.',
       },
     ],
     modelAnswer:
@@ -749,25 +782,25 @@ export const drills: DefendExercise[] = [
         criterion: 'Local index cost',
         midLevel: '“Local is slow.”',
         signal:
-          'Local = scatter-gather to all N shards; p99 becomes the max over N shards (P(at least one slow shard) = 1 − 0.99^N ≈ 47% at N=64).',
+          'Local = scatter-gather to all N shards; p99 becomes the slowest of N shards (probability of hitting ≥1 slow p99 shard is 1 − 0.99^N ≈ 47% at N = 64).',
       },
       {
         criterion: 'Global index cost',
         midLevel: '“Global is fast.”',
         signal:
-          'Global = an extra partitioned write per order, asynchronous (stale reads), and keyed by merchant_id: the largest merchant is a hot index partition; in DynamoDB a throttled GSI throttles base writes.',
+          'Global = an extra partitioned write per order, updated asynchronously (so reads can lag), and keyed by merchant_id: the largest merchant creates a hot index partition, and in DynamoDB a throttled GSI back-pressures base writes.',
       },
       {
         criterion: 'Alternative',
         midLevel: '—',
         signal:
-          'A CDC-fed materialized view keyed by (merchant_id, bucket, time) with salting for top merchants; or co-locate if merchant is the dominant access pattern.',
+          'A CDC-fed materialized view keyed by (merchant_id, bucket, time) with salting for top merchants; or re-shard by merchant_id if merchant queries are the dominant access pattern.',
       },
       {
         criterion: 'Decision rule',
         midLevel: '—',
         signal:
-          'Ties the choice to query ratio and merchant skew: global/view when the query is hot and selective; local when rare or when N is small.',
+          'Ties the choice to query frequency and merchant skew: global index or materialized view when the query is hot and selective; local index when rare or when N is small.',
       },
     ],
   },
@@ -783,24 +816,24 @@ export const drills: DefendExercise[] = [
         criterion: 'Whether to shard',
         midLevel: '“Yes, shard by tenant_id now.”',
         signal:
-          'Cheaper levers first: bigger instance, read replicas for read load, declarative partitioning of the largest tables, archiving cold data. Shard on measured triggers: write throughput ceiling, VACUUM / transaction-ID wraparound risk, restore time vs RTO, per-table size (Notion’s caps: 500 GB/table, 10 TB/db).',
+          'Use cheaper levers first: vertical scaling (bigger box), read replicas for read traffic, single-node declarative table partitioning (splitting big tables by date inside one Postgres), and archiving cold data. Shard only on measured triggers: write ceiling, VACUUM / transaction-ID wraparound risk (Postgres’s 32-bit XID limit), backup restore time vs. Recovery Time Objective (RTO), or per-table size (Notion’s caps: 500 GB/table, 10 TB/db).',
       },
       {
         criterion: 'How to shard',
         midLevel: 'Pick tenant_id.',
         signal:
-          'Logical shards ≫ physical (Notion: 480 over 32) so later resharding moves shards, never re-hashes; tenant directory for placing whales on dedicated shards.',
+          'Logical shards ≫ physical hosts (Notion: 480 over 32) so later resharding moves whole logical shards instead of re-hashing; add a tenant directory to isolate whale tenants onto dedicated shards.',
       },
       {
         criterion: 'What you lose',
         midLevel: '—',
         signal:
-          'Cross-tenant queries, global unique constraints and foreign keys, cross-shard transactions; analytics moves to a warehouse via CDC.',
+          'Cross-tenant SQL queries, global unique constraints and foreign keys, and cheap cross-shard transactions; cross-tenant analytics moves to a warehouse via CDC.',
       },
       {
         criterion: 'Build vs buy',
         midLevel: '—',
-        signal: 'Citus/elastic clusters or Vitess vs app-level routing, with the cost of owning resharding tooling.',
+        signal: 'Managed/OSS sharding (Citus/elastic clusters or Vitess) vs. custom app-level routing, weighing the long-term cost of owning online resharding tooling.',
       },
     ],
   },

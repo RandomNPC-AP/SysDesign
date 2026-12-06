@@ -6,6 +6,7 @@ import type {
   TradeoffCriterion,
   TradeoffOption,
 } from '@/components/lab';
+import { HintTerm } from './Simulator';
 
 // ===========================================================================
 // §3 Cloud & open-source comparison: operating a KV fleet
@@ -51,11 +52,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        You don’t operate membership, bootstrap or repair at all, which is the whole build-vs-buy argument. On-demand
-        tables absorb up to double their previous peak; a launch-day spike beyond that within 30 minutes can throttle
-        unless you pre-warm (warm throughput). The November 2024 cut halved on-demand request prices, making on-demand
-        cheaper than provisioned for many spiky workloads; steady high-QPS workloads still favour provisioned + reserved
-        capacity. 400 KB items push large values to S3 with a pointer.
+        You never operate membership, bootstrap streaming, or anti-entropy repair at all—which is the core build-vs-buy
+        argument. On-demand tables absorb up to double their previous peak immediately, because AWS keeps pre-split
+        headroom behind the scenes; a launch-day spike beyond 2× within 30 minutes can still throttle unless you set
+        warm throughput ahead of time. The November 2024 cut halved on-demand request prices, making on-demand cheaper
+        than provisioned for many spiky workloads, while steady high-QPS traffic still favours provisioned + reserved
+        capacity. The 400 KB item ceiling means large payloads belong in S3 with a pointer stored in DynamoDB.
       </>
     ),
   },
@@ -76,9 +78,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        CQL wire-compatible, so the Cassandra drivers work, but there is no gossip, no nodetool and no repair to run. The
-        1 MB row limit counts column and clustering metadata, TTLs and timestamps. Check feature gaps (e.g. some CQL
-        features) before a lift-and-shift.
+        Wire-compatible with CQL so existing Cassandra client drivers keep working, while AWS hides gossip,{' '}
+        <code>nodetool</code>, and manual anti-entropy repair completely. Watch the 1 MB row cap—it includes column
+        names, clustering keys, TTLs, and timestamps, not just raw value bytes. Audit unsupported CQL features (such as
+        materialized views or certain UDFs) before assuming a drop-in lift-and-shift.
       </>
     ),
   },
@@ -100,10 +103,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        MemoryDB writes to a multi-AZ transaction log before acknowledging, so write latency is single-digit ms while
-        reads stay sub-ms. ElastiCache added durability in June 2026 with a sync mode (no acked-write loss) and an async
-        mode (microsecond writes, up to 10 s loss); durability is node-based only. Online resharding moves slots; a
-        multi-MB “big key” stalls migration (M01).
+        MemoryDB appends every write to a separate multi-AZ transaction log before acknowledging, which guarantees no
+        acked write is lost on node failure (trading microsecond writes for single-digit ms writes while reads remain
+        sub-ms). ElastiCache added durability in June 2026 with a sync mode (zero acked-write loss) and an async mode
+        (microsecond writes, up to 10 s loss window); durability is node-based only. Scaling out migrates hash slots
+        online, so a single multi-MB “big key” blocks the single-threaded engine and stalls migration (M01).
       </>
     ),
   },
@@ -124,9 +128,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Item cap is 2 MB. Raising provisioned RU/s beyond what the current physical partitions can serve triggers splits
-        that can take hours, which is the managed-service version of “capacity arrives late”. Placement and
-        RU-per-partition limits are in M01’s matrix; not repeated here.
+        Item ceiling is 2 MB. Even though Cosmos DB manages membership internally, raising provisioned RU/s beyond what
+        existing physical partitions can serve forces background partition splits that can take hours—the managed-cloud
+        version of “capacity arrives late” if you wait until traffic spikes. Placement and per-partition RU ceilings are
+        in M01’s matrix and not repeated here.
       </>
     ),
   },
@@ -148,9 +153,19 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Real Apache Cassandra, so gossip, phi, bootstrap and streaming behave exactly as in the simulator. The service
-        automates Reaper repair (weekly) and patching, and can extend an existing on-prem ring (hybrid) because it speaks
-        gossip. You still own node sizing and density decisions.
+        Runs genuine Apache Cassandra under the hood, so gossip rounds,{' '}
+        <HintTerm
+          term="phi-accrual"
+          hint="Adaptive failure detector scoring heartbeat silence from observed peer jitter (Cassandra defaults to Φ = 8)."
+        />{' '}
+        convictions, and donor bootstrap streaming behave exactly like the simulator. Azure automates OS patching and
+        weekly Reaper{' '}
+        <HintTerm
+          term="anti-entropy"
+          hint="Background Merkle-tree comparison and repair across replicas to reconcile silent divergence."
+        />{' '}
+        repairs—and because it speaks native gossip, it can join an existing on-prem ring for hybrid migrations. You
+        still own node sizing, disk-fill headroom, and scaling lead times.
       </>
     ),
   },
@@ -172,9 +187,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The successor to Azure Cache for Redis. New Enterprise-tier creation was blocked from April 2026 with retirement
-        around March 31, 2027; Basic/Standard/Premium retire September 30, 2028. A build-vs-buy decision on Azure today
-        should assume Managed Redis.
+        The replacement for Azure Cache for Redis. New Enterprise-tier creation was blocked from April 2026 with
+        retirement around March 31, 2027; Basic/Standard/Premium retire September 30, 2028. Any new Azure build-vs-buy
+        comparison should price Managed Redis, and account for its in-memory durability profile if acked writes cannot
+        be lost.
       </>
     ),
   },
@@ -195,10 +211,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Compute and storage are separated: nodes serve tablets stored in Colossus, so adding or replacing a node moves no
-        bytes, only tablet assignments. Even so, Google documents up to ~20 minutes under load before added nodes help,
-        and warns that a short burst may be over before the rebalance finishes. A single hot row still lands on one node
-        (M01).
+        Compute and storage are decoupled: serving nodes hold no durable data on local disk because SSTables live in
+        Google’s distributed filesystem (Colossus). Adding or replacing a node only reassigns tablet ownership pointers
+        rather than streaming terabytes—eliminating the donor p99 streaming tax. Even without byte copies, Google
+        documents up to ~20 minutes under heavy load before newly added nodes move tablets and lower latency, so short
+        bursts finish before autoscaling helps. A single hot row still pins one server (M01).
       </>
     ),
   },
@@ -219,8 +236,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Cluster mode enabled supports 1–250 shards; cluster mode can’t be changed after creation. Scaling in fails if
-        the smaller shard count can’t hold the data. Expect higher latency while the keyspace rebalances.
+        Cluster mode supports 1–250 shards, but you cannot toggle cluster mode on or off after creation—so plan shard
+        topology up front. Scaling down fails if the remaining shards lack RAM for the current dataset, and client tail
+        latency rises while slots migrate across shards.
       </>
     ),
   },
@@ -243,12 +261,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The reference implementation of this chapter. Gossip runs every second; the phi detector convicts at Φ = 8 by
-        default (DataStax suggests 10–12 on EC2). <code>num_tokens</code> dropped from 256 to 16 in 4.0 with{' '}
-        <code>allocate_tokens_for_local_replication_factor</code> for balance. Bootstraps are serialised by default (
-        <code>cassandra.consistent.rangemovement</code>) because overlapping range movements can break consistency. 4.0
-        zero-copy streaming sends whole SSTables when they fall entirely inside the transferred range, making streaming
-        disk/network-bound (≈ 5× faster in the project’s benchmarks).
+        The reference architecture for this chapter. Gossip ticks every second and the phi-accrual detector convicts at
+        Φ = 8 by default (~18.4 s of silence; DataStax recommends 10–12 on noisy cloud VMs to avoid false positives).
+        Since 4.0, <code>num_tokens</code> dropped from 256 to 16 alongside{' '}
+        <code>allocate_tokens_for_local_replication_factor</code> so rings stay balanced without shrinking rebuild
+        overlap safety too far. Bootstraps run one host at a time by default (<code>cassandra.consistent.rangemovement</code>)
+        because concurrent joins can shift overlapping ranges and break QUORUM consistency. Cassandra 4.0’s zero-copy
+        streaming sends whole SSTables directly off disk when a file falls completely inside the transferred token
+        range, avoiding row deserialization and running ~5× faster in project benchmarks.
       </>
     ),
   },
@@ -269,9 +289,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Tablets replace static vnode ownership with small per-table units that migrate independently, so new nodes start
-        serving after the first tablet arrives and bootstrap/decommission can overlap. Topology changes go through Raft
-        rather than gossip alone. Speed figures are vendor benchmarks; treat them as directional.
+        Tablets replace static vnode token ownership with small, per-table data slices that migrate independently under
+        a Raft-coordinated control plane instead of gossip-only ring changes. That lets a joining node start serving
+        traffic as soon as its first tablet arrives and allows parallel joins/decommissions without range-consistency
+        conflicts. Treat the 6 h vs. 120 h speed figures as directional vendor benchmarks and verify on your own workload.
       </>
     ),
   },
@@ -292,8 +313,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Not Dynamo-style: a strict-serializable ordered KV with an automatic data distributor. Its hard limits (100 KB
-        values, 10 MB and 5 s per transaction) shape the data model; large values are chunked by the layer above.
+        Not a Dynamo-style gossip ring: FoundationDB is a strict-serializable ordered KV store with a dedicated cluster
+        controller and background data distributor that splits and moves shards automatically. Its strict engine limits
+        (100 KB max value, 10 MB and 5 s max per transaction) force higher-level layers to chunk large blobs and break
+        up long scans.
       </>
     ),
   },
@@ -314,9 +337,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Included as the anti-pattern. Every member stores the full keyspace and every write goes through Raft; the
-        default backend quota is 2 GB (≈ 8 GB suggested maximum). Use it for membership and config of your KV store,
-        never as the store.
+        Included deliberately as an anti-pattern. Every etcd voter replicates the entire dataset and runs every write
+        through a single Raft group, so adding nodes actually slows writes down rather than scaling throughput; default
+        storage quota is 2 GB (~8 GB practical max). Use etcd for small control-plane metadata (like Kubernetes state or
+        service config), never as an application KV store.
       </>
     ),
   },
@@ -336,23 +360,23 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Distributed KV-cache pools for LLM serving',
-    text: 'Disaggregated serving systems (e.g. Mooncake-style prefill/decode split, LMCache-style offload) keep transformer KV-cache blocks in a cluster-wide DRAM/SSD store keyed by prefix hash. That store has this chapter’s problems exactly: membership of cache nodes, failure detection (a false “dead” verdict throws away gigabytes of reusable cache), and warm-up of a new node, which starts with a 0% hit rate.',
+    text: 'Disaggregated serving systems (e.g. Mooncake-style prefill/decode split, LMCache-style offload) pool transformer attention KV-cache blocks across cluster DRAM/SSD keyed by prompt prefix hash. That pool hits M02’s exact control-plane traps: tracking cache-node membership, avoiding false failure verdicts (evicting a live node throws away gigabytes of hot prefix cache and forces expensive prefill recompute), and warming up new nodes that join at a 0% hit rate.',
   },
   {
     concept: 'Feature-store online stores',
-    text: 'The online tier of a feature store is a KV store (DynamoDB, Redis/Valkey, Bigtable, Cassandra) read on every inference request. Bootstrap streaming p99 tax shows up directly as model-serving tail latency; large embedding values collide with item limits (400 KB / 1 MB).',
+    text: 'The online tier of an ML feature store is a low-latency KV store (DynamoDB, Redis/Valkey, Bigtable, Cassandra) queried on every inference request. When a storage donor pays a streaming tax during node bootstrap or replacement, that p99 spike shows up straight inside model-serving latency—and large dense embedding vectors frequently collide with per-item ceilings (400 KB / 1 MB).',
   },
   {
     concept: 'Training-cluster failure detection',
-    text: 'Collective-communication timeouts on a GPU job are a fixed-timeout failure detector. Too short and a transient NIC stall kills a multi-thousand-GPU job (an expensive false positive, like auto-evict); too long and a dead rank idles the whole job. Gray failures (slow GPU, flaky link) need Lifeguard-style health scoring rather than binary heartbeats.',
+    text: 'Collective-communication timeouts (like NCCL watchdog timers) on a multi-node GPU training job act as a brittle fixed-timeout failure detector. Set them too tight and a transient network stall aborts a 1,000-GPU run (a massive false positive, just like auto-evict); set them too loose and one dead rank idles millions of dollars of GPUs. Detecting gray failures (a throttled GPU or flaky NIC) needs Lifeguard-style local health scoring instead of binary heartbeats.',
   },
   {
     concept: 'Vector database node rebalancing',
-    text: 'Adding a query node to a sharded vector DB means streaming index segments (often GBs each) and rebuilding or loading the index before it serves: the same time-to-capacity vs donor-p99 trade-off, with index build time added.',
+    text: 'Adding a query node to a sharded vector DB requires streaming multi-gigabyte HNSW/IVF index segments off production donors and loading or rebuilding graphs before the node can serve—replaying the exact time-to-capacity vs. donor-p99 trade-off, with heavy index-build CPU piled on top.',
   },
   {
     concept: 'Agent and session memory',
-    text: 'Conversation state and agent memory are KV workloads with spiky growth. Build vs buy usually lands on a managed KV plus object storage for large blobs; the per-item limit, not throughput, is often the first constraint.',
+    text: 'Multi-turn conversation history and agent scratchpads are classic spiky KV workloads. Build-vs-buy almost always favours a managed KV store paired with object storage (S3/GCS) for large artifacts—because per-item size limits (400 KB–2 MB), not raw QPS, are usually the first wall you hit.',
   },
 ];
 
@@ -475,19 +499,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Failure detection',
     comment: (
       <>
-        Two missed 1 s pings is a 2 s fixed timeout, and a 3 s GC pause or a cross-AZ blip crosses it. Worse, the verdict
-        comes from one observer and immediately changes ownership: every false positive streams a node’s data to new
-        owners and back again when it “rejoins automatically”, so at 16 TB per node a single flapping node means tens of
-        TB of churn. A paused <em>observer</em> will accuse every peer it pings. You’ve wired detection noise straight
-        into data movement.
+        Two missed 1 s pings is a rigid 2 s timeout—any 3 s JVM/runtime pause or cross-AZ network blip trips it. Worse,
+        a single observer’s verdict immediately changes ring ownership: every false alarm kicks off streaming a host’s
+        entire dataset to new owners, and when the node responds seconds later it “rejoins automatically” and streams
+        everything back. At 16 TB per node, one flapping host triggers tens of terabytes of nonstop churn. Worse still,
+        a paused <em>observer</em> wakes up thinking every peer is late and accuses every host it pings. You have wired
+        heartbeat jitter straight into terabyte-scale data movement.
       </>
     ),
     fix: (
       <>
-        Use an adaptive detector (phi-accrual over observed inter-arrival, or SWIM with indirect probes, suspicion state
-        and Lifeguard-style local health). Let suspicion only change routing (coordinators skip the node; writes become
-        hints per B2). Make ownership changes explicit: operator-initiated or after a long, multi-observer confirmation
-        (tens of minutes), and replace a dead node in place rather than re-sharding around it.
+        Replace the fixed timeout with an adaptive detector (<HintTerm term="phi-accrual" hint="Scores silence using each peer’s observed heartbeat arrival distribution: T = Φ · I · ln 10." />{' '}
+        over observed inter-arrival times, or SWIM with indirect probes, a suspicion state, and Lifeguard-style local
+        health). Decouple routing from ownership: suspicion should only tell coordinators to skip the peer and buffer
+        hints (B2), while QUORUM masks the missing copy. Make ring eviction explicit—operator-triggered or gated on a
+        long, multi-observer confirmation (tens of minutes)—and replace dead hosts in place rather than auto-resharding
+        around them.
       </>
     ),
   },
@@ -498,18 +525,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Capacity planning',
     comment: (
       <>
-        Density sets your recovery time. Rebuilding a 16 TB node at a realistic 100–200 MB/s aggregate takes roughly 1–2
-        days, and every range it held runs at 2 of 3 copies with zero QUORUM slack for that whole window. At 85% full
-        there is no room for compaction (size-tiered compaction can temporarily need as much free space as the data it
-        merges) or for receiving streamed data, so the trigger fires exactly when you can least afford to add a node.
-        Nine nodes also means losing one is 11% of capacity.
+        Per-node density directly dictates how long you stay exposed after a hardware failure. Rebuilding a 16 TB node
+        at a realistic 100–200 MB/s aggregate takes ~1–2 days, leaving every token range it held at 2 of 3 copies (zero
+        QUORUM slack) for that entire window—if one overlapping peer fails meanwhile, affected keys become unavailable.
+        Running local NVMe to 85% full also starves the storage engine: compaction needs temporary scratch space (up to
+        the size of the SSTables being merged) and incoming streams need free disk, so the scale-out trigger fires only
+        when disks are already too full to safely rebalance. Finally, with only 9 nodes, losing a single host wipes out
+        11% of cluster throughput.
       </>
     ),
     fix: (
       <>
-        Size by the replace window, not disk price: pick density so a node rebuilds within your RF−1 risk budget (e.g. ≤
-        4 h → ~2–4 TB/node), target ≤ 50–60% disk fill, and trigger scale-out on projected days-to-threshold, including
-        the bootstrap duration.
+        Size density backwards from your target replace window, not SSD sticker price: cap data per host so a rebuild
+        finishes inside your RF−1 risk budget (e.g., ≤ 4 h → ~2–4 TB/node), keep disks ≤ 50–60% full for compaction and
+        streaming headroom, and trigger scale-out on projected days-to-threshold including full bootstrap time.
       </>
     ),
   },
@@ -520,18 +549,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Bootstrap / streaming',
     comment: (
       <>
-        Joining several nodes at once makes their range movements overlap; Cassandra refuses this by default because a
-        key can briefly have the wrong replica set and QUORUM reads can miss acknowledged writes. Unthrottled streaming
-        also runs on the donors, which are your already-busy production nodes during a pre-peak ramp, so client p99
-        degrades exactly while you’re trying to add headroom. “Clients pick up the ring within seconds” ignores that a
-        joining node doesn’t serve reads until its streams finish.
+        Bootstrapping multiple nodes simultaneously shifts overlapping token ranges at the same time; Cassandra blocks
+        this by default (<code>consistent.rangemovement</code>) because a key’s replica set can briefly diverge so
+        QUORUM reads miss recently acknowledged writes. Running streams unthrottled also saturates disk and CPU on the
+        donor nodes—which are your live production hosts ramping into Black Friday—causing client p99 latency to spike
+        precisely when you are trying to add headroom. Finally, “clients pick up the ring within seconds” confuses
+        gossip visibility with readiness: a joining node cannot serve reads until its multi-hour data streams finish.
       </>
     ),
     fix: (
       <>
-        Join one node at a time (or use a system with tablet-level, Raft-coordinated movement), throttle per-donor
-        streaming against a p99 SLO, start weeks before the peak, and track “capacity online” from stream completion,
-        not from node launch.
+        Add nodes serially one at a time (or adopt a Raft-coordinated tablet engine like ScyllaDB tablets that safely
+        parallelizes moves), cap per-donor stream throughput against a client p99 SLO, start scaling weeks before Black
+        Friday, and measure “new capacity online” from stream completion rather than instance boot.
       </>
     ),
   },
@@ -542,17 +572,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Anti-entropy',
     comment: (
       <>
-        Depth 10 is 1,024 leaves. Over roughly 5 TB of primary ranges per node that’s ≈ 5 GB per leaf, so one divergent
-        1 KB row causes a 5 GB stream, and a few thousand scattered mismatches stream nearly the whole range. Repair
-        becomes the largest network consumer in the cluster and competes with bootstrap streaming. You saved megabytes
-        of tree memory and pay terabytes of transfer.
+        A binary <HintTerm term="Merkle tree" hint="Hash tree per token range; mismatches trigger streaming the entire leaf’s key range." />{' '}
+        of depth 10 has only 2¹⁰ = 1,024 leaves. Spread across ~5.3 TB of primary ranges on a 16 TB node, every single
+        leaf covers ~5 GB of keys. That means one divergent 1 KB row forces the replicas to stream a full 5 GB leaf
+        (5,000,000× amplification!), and a few thousand scattered mismatches end up re-streaming nearly the entire disk.
+        Repair becomes the heaviest network consumer in the cluster and fights bootstrap streams and live traffic—saving
+        a few megabytes of RAM at the cost of terabytes of network transfer.
       </>
     ),
     fix: (
       <>
-        Size leaves, not depth: choose depth so a leaf covers tens of MB or less (depth 15–20, or split repair into
-        sub-ranges each with its own tree), use incremental repair so already-repaired SSTables are skipped, and monitor
-        bytes streamed per repair as a first-class metric.
+        Size trees by target leaf bytes, not a fixed depth: pick depth 15–20 (or split repair into smaller sub-ranges,
+        each with its own tree) so each leaf covers tens of MB or less. Enable incremental repair so already-synced
+        SSTables are skipped, and alert on bytes streamed per repair run as a first-class metric.
       </>
     ),
   },
@@ -622,36 +654,40 @@ export const estimate: EstimationExercise = {
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Storage: <code>40 TB × 3 = 120 TB</code> replicated; usable per node <code>7.5 × 0.5 = 3.75 TB</code>;{' '}
-        <code>120 / 3.75 = 32</code> nodes.
+        <strong>Storage ceiling:</strong> <code>40 TB × 3 = 120 TB</code> total replicated bytes. Keeping 7.5 TB disks
+        ≤ 50% full leaves <code>3.75 TB</code> usable per node (reserving half for compaction merges and incoming
+        streams), so storage requires <code>120 / 3.75 = 32</code> nodes.
       </li>
       <li>
-        Throughput: <code>600,000 × 2 = 1.2M</code> replica-ops/s; <code>1.2M / 60,000 = 20</code> nodes. Storage sets
-        the count: <code>max(32, 20) = 32</code>. (Say it: this is a storage-bound fleet, so denser nodes are tempting,
-        and they lengthen step 3.)
+        <strong>Throughput ceiling:</strong> QUORUM touches 2 replicas per op → <code>600,000 × 2 = 1.2M</code>{' '}
+        replica-ops/s at peak. Dividing by <code>60,000</code> safe replica-ops/s per host gives <code>20</code> nodes.
+        Storage dominates: <code>max(32, 20) = 32</code> nodes. (Call this out explicitly: a storage-bound fleet tempts
+        teams to pack denser disks, which directly stretches the replace window in step 3.)
       </li>
       <li>
-        Replace window: <code>120 TB / 32 = 3.75 TB</code> per node; <code>3,750,000 MB / 400 MB/s = 9,375 s ≈ 2.6 h</code>{' '}
-        at RF−1.
+        <strong>Replace window:</strong> Each of the 32 nodes holds <code>120 TB / 32 = 3.75 TB</code>. Streaming{' '}
+        <code>3,750,000 MB</code> at <code>400 MB/s</code> takes <code>9,375 s ≈ 2.6 h</code>—the window during which
+        the dead host’s ranges run at RF−1 (2 of 3 copies, zero QUORUM slack).
       </li>
       <li>
-        DynamoDB: month = <code>2,592,000 s</code>. Writes: <code>60,000/s × 2.592e6 = 155,520 M</code> × $0.625 ={' '}
-        <strong>$97,200</strong>. Reads: <code>240,000/s × 2.592e6 = 622,080 M</code> × $0.125 ={' '}
-        <strong>$77,760</strong>. Storage: <code>40,000 GB × $0.25 = $10,000</code>. Total ≈{' '}
-        <strong>$184,960/month</strong>.
+        <strong>DynamoDB on-demand:</strong> 30 days = <code>2,592,000 s</code>. Writes (20% of 300k/s):{' '}
+        <code>60,000/s × 2.592e6 = 155,520 M</code> × $0.625 = <strong>$97,200</strong>. Strong reads (80% of 300k/s):{' '}
+        <code>240,000/s × 2.592e6 = 622,080 M</code> × $0.125 = <strong>$77,760</strong>. Storage (logical, replicas
+        included): <code>40,000 GB × $0.25 = $10,000</code>. Total ≈ <strong>$184,960/month</strong>.
       </li>
       <li>
-        Self-hosted: nodes <code>32 × $2,000 = $64,000</code>; people <code>$40,000</code>; cross-AZ:{' '}
-        <code>60,000 writes/s × 1 KB × 2 copies = 120 MB/s</code> →{' '}
+        <strong>Self-hosted:</strong> Instances <code>32 × $2,000 = $64,000</code>; engineers <code>$40,000</code>;
+        cross-AZ replication: <code>60,000 writes/s × 1 KB × 2 remote copies = 120 MB/s</code> →{' '}
         <code>120 × 2.592e6 / 1,000 = 311,040 GB × $0.02 ≈ $6,220</code>. Total ≈ <strong>$110,220/month</strong>.
       </li>
       <li>
-        Staff sanity check: self-hosting looks ≈ 40% cheaper, but (a) eventually consistent reads halve the DynamoDB read
-        line, (b) provisioned capacity with reserved pricing for this steady load can cut the request lines
-        substantially, (c) the people line is a floor, not an estimate, since an on-call rotation needs more than two
-        engineers, and (d) you also inherit upgrades, repair, capacity lead time and incident risk. At this scale it’s
-        close to a wash; build only for a requirement the managed service can’t meet (latency, item size, cost at 10×
-        scale, data residency), and keep a KV abstraction layer so you can switch later.
+        <strong>Staff sanity check:</strong> Self-hosting looks ~40% cheaper on paper, but (a) switching reads that
+        tolerate eventual consistency halves DynamoDB’s $77.8k read line, (b) provisioned + reserved capacity for steady
+        traffic cuts DynamoDB’s request spend sharply, (c) 2 engineers is a bare floor (a sustainable 24/7 on-call
+        rotation takes 4–6 people), and (d) self-hosting inherits upgrades, repair tuning, multi-day scaling lead times,
+        and pager risk. At this scale it is roughly a wash: build/self-host only for a hard requirement managed stores
+        can’t meet (sub-ms p99, item limits, 10× scale unit economics, data residency), and wrap the store in a KV
+        abstraction layer so you stay free to move later.
       </li>
     </ol>
   ),
@@ -673,26 +709,26 @@ export const drills: DefendExercise[] = [
         criterion: 'Detector design',
         midLevel: '“5 s is fine, maybe 10 s.”',
         signal:
-          'A fixed timeout can’t fit both same-rack and cross-AZ links or GC pauses. Phi-accrual adapts to each link’s observed inter-arrival; SWIM adds indirect probes and a suspicion state before declaring failure.',
+          'A single fixed timeout cannot fit both low-jitter same-rack links, noisier cross-AZ links, and stop-the-world GC pauses. Phi-accrual adapts to each peer’s observed inter-arrival distribution (outputting a continuous score Φ instead of binary dead/alive); SWIM adds randomized indirect probes and a suspicion window so a slow node can refute before eviction.',
         redFlag: '“Lower the timeout to 1 s so failover is faster.”',
       },
       {
         criterion: 'Observer health',
         midLevel: '—',
         signal:
-          'A paused or overloaded observer sees everyone as late. Lifeguard-style local health (or a local-pause guard) scales the observer’s own timeouts; >50× fewer false positives in HashiCorp’s results.',
+          'A paused or overloaded observer wakes up seeing every healthy peer as late. Adding Lifeguard-style local-health awareness (stretching timeouts when the observer itself is behind) or a local-pause guard prevents one sick node from accusing the ring (>50× fewer false positives in HashiCorp’s Lifeguard results).',
       },
       {
         criterion: 'Action on suspicion',
         midLevel: '“Re-replicate its data to other nodes.”',
         signal:
-          'Two tiers: suspicion changes routing only (hints, B2); ownership change is explicit, slow, and multi-observer. Replace a dead node in place rather than re-sharding.',
+          'Separate cheap routing from expensive data movement: suspicion only tells coordinators to skip the peer and buffer hints (B2), while QUORUM masks one missing replica. Ownership eviction must be explicit, slow, and multi-observer—and dead hosts should be replaced in place rather than auto-resharded.',
       },
       {
         criterion: 'Quantified trade-off',
         midLevel: '—',
         signal:
-          'Detection time = threshold time + gossip dissemination (≈ log₁₊f N + ln N / f rounds). Cost of a false positive (TB streamed, p99) vs cost of slow detection (requests to a dead node, mostly masked by QUORUM).',
+          'End-to-end detection time = Φ silence threshold + gossip dissemination (≈ log₁₊f N + ln N / f rounds). Balance false-positive cost (TB streamed + donor p99 spikes if evicted) against slow-detection cost (extra latency on requests hitting a dead peer, mostly masked by QUORUM).',
       },
     ],
     modelAnswer:
@@ -710,25 +746,25 @@ export const drills: DefendExercise[] = [
         criterion: 'Time math',
         midLevel: '“Add 6 nodes, it rebalances.”',
         signal:
-          'Each join moves ≈ 36 TB / 13 ≈ 2.8 TB; at 8 donors × 25 MB/s ≈ 4 h, and joins are serialised: 6 nodes ≈ 24 h before any throttle increase. It fits in 3 days only if started now.',
+          'Work out the byte transfer: adding node 13 streams ≈ 36 TB / 13 ≈ 2.8 TB. With ~8–12 donors at 25 MB/s (~200–300 MB/s), each join takes ~3–4 hours—and because joins must serialize one at a time, 6 new nodes take ~18–24 hours before any throttle tuning. It fits inside 3 days only if you start immediately.',
       },
       {
         criterion: 'Donor impact',
         midLevel: '—',
         signal:
-          'Streaming runs on donors already at 70% CPU; raising the throttle trades join time for p99. Join off-peak, watch p99 per donor, use zero-copy streaming where SSTables allow.',
+          'Streaming consumes disk and CPU on donors already running at 70% CPU, so cranking the throttle trades faster join time for elevated client p99. Schedule joins during off-peak troughs, watch per-donor p99 as the stop-signal, and enable zero-copy SSTable streaming if the engine supports it.',
       },
       {
         criterion: 'Alternatives',
         midLevel: '—',
         signal:
-          'Vertical scale (bigger instances, replace-in-place), add a cache tier for read-heavy keys (M03), shed non-critical traffic; on managed services: pre-warm (DynamoDB warm throughput) or add Bigtable nodes a day early because rebalancing still takes ~20 min.',
+          'Consider faster levers if the window is tight: vertical scaling (rolling in-place upgrades to larger instances), fronting read-heavy hot keys with a cache tier (M03), or shedding non-critical traffic. Note the managed contrast too: pre-warm DynamoDB warm throughput or scale Bigtable a day ahead (rebalancing still takes ~20 min under load).',
       },
       {
         criterion: 'Risk',
         midLevel: '—',
         signal:
-          'Concurrent bootstraps are refused for consistency; disk headroom on joiners and donors; capacity counts as online only after streams finish.',
+          'Do not run concurrent bootstraps (overlapping range moves break consistency); verify disk headroom on both donors and joiners; and never count a new node as “live capacity” until its bootstrap streams finish and it switches to NORMAL.',
       },
     ],
   },
@@ -744,26 +780,26 @@ export const drills: DefendExercise[] = [
         criterion: 'Cost with numbers',
         midLevel: '“Building is cheaper, no vendor margin.”',
         signal:
-          'Request + storage cost vs node-months, cross-AZ replication traffic and on-call headcount; on-demand vs provisioned + reserved; shows where the curves cross.',
+          'Price both options end-to-end: managed request + storage cost (comparing on-demand vs. provisioned + reserved capacity at steady 2M ops/s) against self-hosted instances, cross-AZ replication bandwidth, and a real 24/7 on-call rotation—showing explicitly where the cost curves cross.',
         redFlag: '“We need full control” with no requirement attached.',
       },
       {
         criterion: 'What you own forever',
         midLevel: '—',
         signal:
-          'Membership, failure detection, bootstrap and replace runbooks, repair, upgrades, capacity lead time, incident response; Kestrel’s RFC flaws are exactly these.',
+          'Building or self-hosting means owning the entire control plane permanently: gossip and phi-accrual tuning, bootstrap/replace runbooks, Merkle-tree anti-entropy repair, rolling upgrades, multi-day capacity lead times, and 3 a.m. incidents—every single trap highlighted in RFC-088 Kestrel.',
       },
       {
         criterion: 'Fit',
         midLevel: '—',
         signal:
-          'Session data is ephemeral and latency-sensitive: an in-memory KV with durability options (MemoryDB / ElastiCache durable mode / Managed Redis) may fit better than either; 400 KB / 1 MB item limits vs value sizes.',
+          'Match the store to the workload: session data is short-lived (TTL-bound) and latency-sensitive, so a managed in-memory KV with durability options (MemoryDB, ElastiCache durable mode, or Azure Managed Redis) often fits better than a disk-backed Dynamo ring. Verify 1–20 KB values against item ceilings (well under 400 KB / 1 MB / 512 MB).',
       },
       {
         criterion: 'Keep the option',
         midLevel: '—',
         signal:
-          'A KV abstraction layer (Netflix KV DAL: namespaces mapped to backing stores, chunking large values) lets you start managed and move backends without rewriting callers.',
+          'Make the choice reversible: introduce a thin KV Data Abstraction Layer (like Netflix KV DAL—mapping logical namespaces to backing stores and chunking large values) so callers never couple to a vendor SDK and you can migrate backends later if scale truly justifies it.',
       },
     ],
   },

@@ -706,13 +706,13 @@ export function toResult(m: Model): SimulationResult {
       label: 'Detection time',
       value: `${d.T.toFixed(1)} s + ${d.convergeS.toFixed(d.convergeS < 10 ? 1 : 0)} s gossip`,
       tone: d.allKnowS <= 30 ? 'ok' : d.allKnowS <= 120 ? 'warn' : 'bad',
-      hint: 'Φ threshold time + rounds to spread the verdict',
+      hint: 'Silence needed to cross Φ (T = Φ · I · ln 10) plus gossip rounds for every node in N_g to learn the verdict.',
     },
     {
       label: 'False suspicions',
       value: fmtPerHour(d.falseH, d.falseCapped),
       tone: d.falseH < 0.01 ? 'ok' : d.falseH < 1 ? 'warn' : 'bad',
-      hint: `Healthy nodes convicted per hour (jitter ${fmtPerHour(d.jitterH, false)} + paused targets ${fmtPerHour(d.targetH, false)} + paused observers ${fmtPerHour(d.observerH, false)})`,
+      hint: `Healthy nodes wrongly marked dead per hour across N_g: network jitter (${fmtPerHour(d.jitterH, false)}) + paused target hosts (${fmtPerHour(d.targetH, false)}) + paused observers accusing healthy peers (${fmtPerHour(d.observerH, false)}).`,
     },
     {
       label: 'Re-replication',
@@ -721,31 +721,31 @@ export function toResult(m: Model): SimulationResult {
           ? '0 TB/day'
           : `${m.reReplCapped ? '>10 PB' : fmtTB(m.reReplTBday)}/day${m.reReplSaturated ? ' (saturated)' : ''}`,
       tone: m.reReplTBday === 0 ? 'ok' : m.reReplTBday < 1 ? 'warn' : 'bad',
-      hint: 'Auto-evict only: data streamed because of false suspicions',
+      hint: 'Auto-evict mode only: total terabytes needlessly copied per day when false suspicions trigger ownership handoff and later rejoin churn.',
     },
     {
       label: 'Gossip',
       value: `${d.rounds} rounds · ${d.gossipKBs < 10 ? d.gossipKBs.toFixed(1) : Math.round(d.gossipKBs)} KB/s`,
       tone: d.rounds <= 10 ? 'ok' : d.rounds <= 20 ? 'warn' : 'bad',
-      hint: 'Per-node bandwidth with full-state digests (N_g from Advanced)',
+      hint: 'Convergence rounds (log_{1+f} N + ln N / f) and per-node digest traffic using cluster size N_g from Advanced (100 B full-state entry per peer).',
     },
     {
       label: 'Time to join n9',
       value: p.joining ? fmtDuration(m.joinS) : '—',
       tone: !p.joining ? 'neutral' : m.joinS < 6 * 3600 ? 'ok' : m.joinS < 86_400 ? 'warn' : 'bad',
-      hint: 'dataJoin / (donors × per-stream throttle)',
+      hint: 'Time for n9 to receive its token ranges: dataJoin ÷ min(donors × effective per-stream rate, 1,500 MB/s ingest cap).',
     },
     {
       label: 'Replace window',
       value: m.replaces.length === 0 ? '—' : `${fmtDuration(m.windowS)} · P(2nd) ${fmtProb(m.pSecond)}`,
       tone: m.replaces.length === 0 ? 'neutral' : m.windowS < 6 * 3600 ? 'ok' : m.windowS < 86_400 ? 'warn' : 'bad',
-      hint: 'Time some ranges run at RF−1 after a node dies',
+      hint: 'How long a dead node’s ranges run at 2 of 3 copies (zero QUORUM slack) until rebuild finishes, plus probability another overlapping replica fails during that window.',
     },
     {
       label: 'Client p99',
       value: m.saturated ? '>100 ms (saturated)' : `${m.p99Ms.toFixed(1)} ms`,
       tone: m.saturated ? 'bad' : tone(m.p99Ms, 10, 25),
-      hint: 'Approximation: worst replica’s M/M/1 p99',
+      hint: 'Worst-case serving replica tail latency (4.6 × M/M/1 mean) after subtracting donor streaming tax from node capacity; clamped at 115 ms (>100 ms saturated).',
     },
     {
       label: 'Repair transfer',
@@ -754,7 +754,7 @@ export function toResult(m: Model): SimulationResult {
           ? '0 B (no divergence)'
           : `${fmtTB(mk.streamedTB)} for ${fmtCount(p.divergentKeys)} keys (${fmtRatio(mk.overstream)}×)`,
       tone: tone(mk.overstream, 10, 1000),
-      hint: 'Merkle leaf size × mismatched leaves',
+      hint: 'Bytes transferred during one range repair: leaf size (primary range ÷ 2^d) × mismatched leaves. Multiplier shows how much extra clean data rides along per divergent key.',
     },
   ];
   return { nodes, edges, metrics, events: m.events };
