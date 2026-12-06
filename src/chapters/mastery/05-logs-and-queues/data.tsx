@@ -55,12 +55,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        At-least-once with occasional duplicates. The <strong>visibility timeout</strong> (default 30 s) is the trap: if a
-        handler runs longer, the message reappears and runs twice; set it above p99 handler time or extend it with
-        heartbeats. Redrive policy <code>maxReceiveCount</code> moves poison messages to a DLQ (set the DLQ’s retention{' '}
-        <em>longer</em> than the source queue’s, because the original enqueue timestamp is kept). Long polling (up to 20 s)
-        cuts empty receives. No replay: consumed = deleted. Scales with consumers, so none of Kafka’s partition cap or
-        rebalances.
+        At-least-once delivery with occasional duplicates. The <strong>visibility timeout</strong> (default 30 s)—the
+        lease window that hides an in-flight message from other workers—is the main trap: if a handler runs longer than
+        30 s, SQS assumes it crashed, releases the message to a second worker, and runs it twice. Set it above p99 handler
+        time or extend it periodically with heartbeats. A <strong>redrive policy</strong> (<code>maxReceiveCount</code>)
+        automatically parks poison messages in a DLQ after N failed deliveries (set the DLQ’s retention <em>longer</em>{' '}
+        than the source queue’s, because SQS keeps the original enqueue timestamp). <strong>Long polling</strong> (up to
+        20 s) holds the receive call open until a message arrives, cutting empty polls and cost. Consumed means deleted
+        (no replay), and throughput scales directly with worker count—zero partition caps or rebalances.
       </>
     ),
   },
@@ -82,11 +84,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Ordering is per <strong>message-group ID</strong>; a poison message blocks its group until it hits{' '}
-        <code>maxReceiveCount</code>, which is head-of-line blocking at group granularity. One hot group ID caps
-        throughput like a hot partition. Deduplication window is 5 minutes (unverified). Throughput limits depend on
-        high-throughput mode (unverified: check the current quota table; the quotas page returned no table when this
-        chapter was verified).
+        Strict ordering is scoped to each <strong>message-group ID</strong> (e.g., <code>order_512</code>): only one
+        worker can hold in-flight messages for a given group at a time. That means one poison message blocks every later
+        message in the same group until it hits <code>maxReceiveCount</code> (head-of-line blocking at group granularity),
+        and one hot group ID caps throughput just like a hot Kafka partition. Content/ID deduplication window is 5 minutes
+        (unverified). Throughput ceilings depend on whether high-throughput FIFO mode is enabled (unverified: check the
+        current quota table; the quotas page returned no table when this chapter was verified).
       </>
     ),
   },
@@ -108,11 +111,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Per-shard write 1 MB/s or 1,000 records/s; read 2 MB/s shared by all consumers of the shard unless enhanced
-        fan-out (dedicated 2 MB/s per consumer, extra cost); <code>GetRecords</code> is limited to 5 calls/s per shard, so
-        polling consumers must not be sub-200 ms (all verified). Retention 24 h to 365 d (verified), so unlike Kafka the
-        retention extension costs money per GB-hour. Hot shard = throttling (
-        <code>ProvisionedThroughputExceededException</code>), the same hot-key problem as M01.
+        Each shard (Kinesis’s name for a partition) caps writes at 1 MB/s or 1,000 records/s and caps reads at 2 MB/s{' '}
+        <em>shared across all consumer apps</em> reading that shard—unless you pay extra for{' '}
+        <strong>enhanced fan-out</strong>, which gives each registered consumer its own dedicated 2 MB/s HTTP/2 push pipe.
+        Standard <code>GetRecords</code> polling is capped at 5 calls/s per shard, so polling faster than every 200 ms
+        throttles your consumers (all verified). Retention extends from 24 h up to 365 d (verified), billed per GB-hour.
+        A hot partition key triggers <code>ProvisionedThroughputExceededException</code>—the same hot-shard ceiling
+        covered in <code>mastery-01-partitioning</code>.
       </>
     ),
   },
@@ -134,12 +139,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Kafka API, you still own partition counts, consumer lag and rebalances; AWS owns brokers and patching. Standard: 90
-        brokers per account and 30 (ZooKeeper) or 60 (KRaft) per cluster (verified). Express brokers publish per-size
-        partition guidance: <code>express.m7g.large</code> recommended 1,000 / max 1,500;{' '}
-        <code>express.m7g.4xlarge</code> 6,000 / 8,000; <code>express.m7g.16xlarge</code> 20,000 / 32,000 (verified).
-        Cross-AZ replication traffic is not billed to you inside MSK but cross-AZ <em>consumer</em> reads are, unless you
-        enable follower fetching (rack-aware) (unverified: confirm billing).
+        Full Kafka API where AWS patches and replaces brokers, but <strong>you still own</strong> partition sizing,
+        consumer lag, rebalances, and offset bugs. Standard clusters allow 90 brokers per account and 30 (ZooKeeper) or 60
+        (KRaft) per cluster (verified). Express brokers publish per-size partition caps:{' '}
+        <code>express.m7g.large</code> recommended 1,000 / max 1,500; <code>express.m7g.4xlarge</code> 6,000 / 8,000;{' '}
+        <code>express.m7g.16xlarge</code> 20,000 / 32,000 (verified). Broker-to-broker cross-AZ replication inside MSK is
+        not billed to you, but cross-AZ <em>consumer</em> reads are—unless you enable{' '}
+        <strong>rack-aware follower fetching</strong> so consumers read from a replica in their own AZ (unverified:
+        confirm current billing).
       </>
     ),
   },
@@ -161,11 +168,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Queue with built-in DLQ sub-queue, <code>MaxDeliveryCount</code> (default 10) and <strong>lock duration</strong>{' '}
-        (default 1 min; the visibility-timeout equivalent). Sessions give per-session FIFO and exclusive consumer. Message
-        size counts properties and body; Premium’s large-message limit is set per entity and only applies over AMQP
-        (HTTP is 1 MB; the SBMP protocol is retired). Use for transactional business messaging, not for 100k msgs/s
-        streams (unverified limits).
+        Enterprise queue with a built-in dead-letter sub-queue, <code>MaxDeliveryCount</code> (default 10 retries before
+        DLQ), and <strong>lock duration</strong> (default 1 min—the equivalent of SQS’s visibility timeout: if a worker
+        doesn’t finish or renew the lock in time, the message returns to the queue). Enabling <strong>sessions</strong>{' '}
+        gives per-session FIFO ordering with one exclusive consumer per session. Message size includes both headers and
+        body; Premium’s up-to-100 MB limit is configured per entity and works over AMQP only (HTTP caps at 1 MB; the legacy
+        SBMP protocol is retired). Best for transactional business workflows, not 100k msgs/s firehoses (unverified
+        limits).
       </>
     ),
   },
@@ -187,12 +196,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Kafka-protocol endpoint, but a subset: no broker-side features such as transactions/compaction on lower tiers
-        (unverified). Partitions per hub: Basic/Standard 32, Premium 100, Dedicated 1,024; retention 1 d Basic, 7 d
-        Standard, 90 d Premium/Dedicated; Standard/Premium event size 1 MB, Dedicated 20 MB; consumer groups per hub:
-        Basic 1, Standard 20, Premium 100, Dedicated 1,000 (all verified, quotas page updated 2026-02-05). A Standard TU
-        is 1 MB/s or 1,000 events/s ingress and 2 MB/s egress (verified), so throughput is bought in TUs, not just
-        partitions. Standard partition count is fixed at creation (unverified: confirm per tier).
+        Exposes a Kafka-compatible wire protocol, but only a subset of broker features on lower tiers (e.g., advanced
+        stream features like transactions/compaction are missing on lower tiers—unverified, and covered in M19). Verified
+        tier caps (quotas page updated 2026-02-05): partitions per hub are 32 (Basic/Standard), 100 (Premium), and 1,024
+        (Dedicated); retention is 1 d (Basic), 7 d (Standard), and 90 d (Premium/Dedicated); event size is 1 MB
+        (Standard/Premium) and 20 MB (Dedicated); consumer groups per hub are 1 (Basic), 20 (Standard), 100 (Premium), and
+        1,000 (Dedicated). On Standard, you buy capacity in <strong>Throughput Units (TUs)</strong>—each TU equals 1 MB/s
+        or 1,000 events/s ingress and 2 MB/s egress (verified)—so adding partitions without adding TUs does not raise
+        throughput. Standard partition count is fixed at creation (unverified: confirm per tier).
       </>
     ),
   },
@@ -214,12 +225,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Per-message ack (queue semantics) <em>plus</em> seek-to-timestamp replay and topic retention up to 31 d
-        (verified); subscription retention defaults to 7 d. Ordering keys limit publisher throughput to{' '}
-        <strong>1 MBps per ordering key</strong> (verified): ordering is a hot-key cap again. Dead-letter topic with{' '}
-        <code>max_delivery_attempts</code> (5 to 100, default 5; verified); forwarding is best-effort, so it can happen a
-        few attempts early or late. Ack deadline is extendable (unverified max). Message size 10 MB (verified). No
-        partitions to size, which is the point: it trades Kafka’s control for no rebalances.
+        Blends queue ergonomics (per-message acks, no partitions to size, no consumer-group rebalances) with{' '}
+        <strong>seek-to-timestamp replay</strong> backed by topic retention up to 31 d (verified; subscription retention
+        defaults to 7 d). Optional <strong>ordering keys</strong> enforce strict order per key, but cap publisher
+        throughput at <strong>1 MBps per ordering key</strong> (verified)—so ordering reintroduces a hot-key ceiling.
+        Native dead-letter topic triggers after <code>max_delivery_attempts</code> (5 to 100, default 5; verified), though
+        forwarding is best-effort and may fire a couple of attempts early or late. Ack deadline (its visibility timeout)
+        can be extended while work runs (unverified max). Max message size is 10 MB (verified).
       </>
     ),
   },
@@ -241,14 +253,16 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        4.0 defaults, verified: <code>acks=all</code>, <code>enable.idempotence=true</code>,{' '}
-        <code>min.insync.replicas=1</code>, <code>session.timeout.ms=45000</code>, <code>max.poll.interval.ms=300000</code>,{' '}
-        <code>max.poll.records=500</code>, <code>unclean.leader.election.enable=false</code>, <code>retention.ms</code> = 7
-        d, and the KIP-848 consumer rebalance protocol is GA in 4.0 but must be enabled with{' '}
-        <code>group.protocol=consumer</code> (classic remains the default). Note the <code>min.insync.replicas=1</code>{' '}
-        default: <code>acks=all</code> alone is not durability. Changing partition count remaps keys (M01). Cooperative
-        rebalancing (KIP-429) needs <code>CooperativeStickyAssignor</code>; <code>RangeAssignor</code> and{' '}
-        <code>RoundRobinAssignor</code> are eager-only.
+        Kafka 4.0 defaults (verified): <code>acks=all</code>, <code>enable.idempotence=true</code>,{' '}
+        <code>min.insync.replicas=1</code>, <code>session.timeout.ms=45000</code>, <code>max.poll.interval.ms=300000</code>
+        , <code>max.poll.records=500</code>, <code>unclean.leader.election.enable=false</code> (refuses to elect an
+        out-of-sync follower that would drop committed data), and <code>retention.ms</code> = 7 d. The broker-driven{' '}
+        <strong>KIP-848</strong> consumer rebalance protocol is GA in 4.0, but opt-in via{' '}
+        <code>group.protocol=consumer</code> (classic client-driven rebalancing remains the default). Watch the{' '}
+        <code>min.insync.replicas=1</code> trap: <code>acks=all</code> alone does not protect durability when the ISR
+        shrinks. Increasing partitions later remaps keys (<code>mastery-01-partitioning</code>). Client-side cooperative
+        rebalancing (KIP-429) requires <code>CooperativeStickyAssignor</code>; <code>RangeAssignor</code> and{' '}
+        <code>RoundRobinAssignor</code> are stop-the-world eager only.
       </>
     ),
   },
@@ -270,12 +284,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Quorum queues (Raft) replace mirrored classic queues for HA; streams give a Kafka-like log on the same broker.
-        Built-in <strong>credit-based flow control</strong> blocks fast publishers when queues back up, so back pressure
-        reaches the producer (Release It!), unlike a Kafka log that absorbs until retention. Consumer{' '}
-        <strong>prefetch</strong> is the throughput/fairness knob: a large prefetch lets one slow consumer hoard
-        messages. Unbounded queue growth is the failure mode; set <code>max-length</code> or TTL and a dead-letter
-        exchange.
+        <strong>Quorum queues</strong> (Raft-replicated) replace older mirrored classic queues for high availability,
+        while <strong>RabbitMQ Streams</strong> add an append-only, replayable log mode on the same broker. Built-in{' '}
+        <strong>credit-based flow control</strong> slows down or blocks fast publishers when broker memory/queues back
+        up—propagating real backpressure upstream (<em>Release It!</em>), whereas Kafka absorbs traffic until retention
+        expires. Tune consumer <strong>prefetch</strong> (how many unacked messages a worker can hold at once): setting it
+        too high lets one slow consumer hoard work while idle peers starve. Always cap queue depth with{' '}
+        <code>max-length</code> or TTL plus a dead-letter exchange so a dead consumer cannot OOM the broker.
       </>
     ),
   },
@@ -297,11 +312,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Storage (BookKeeper) is separate from brokers, so adding brokers does not rebalance data; subscription types decide
-        semantics: <code>Exclusive</code>/<code>Failover</code> behave like a Kafka partition consumer, <code>Shared</code>{' '}
-        behaves like a queue (consumers can exceed partitions, no per-key order), <code>Key_Shared</code> gives per-key
-        order with more consumers than partitions. Built-in retry letter topic and DLQ per subscription. Cost is operating
-        two systems (brokers and bookies).
+        Splits stateless serving brokers from log storage (<strong>Apache BookKeeper</strong> “bookies”), so adding a
+        broker does not trigger terabytes of partition-data rebalancing. Each subscription picks its own delivery model:{' '}
+        <code>Exclusive</code> and <code>Failover</code> behave like Kafka’s one-consumer-per-partition model;{' '}
+        <code>Shared</code> acts like a work queue (more consumers than partitions, no per-key order);{' '}
+        <code>Key_Shared</code> preserves per-key order even when consumers outnumber partitions. Includes native retry
+        and dead-letter topics per subscription. The trade-off is operational weight: you run and upgrade two distributed
+        systems (brokers + bookies) instead of one.
       </>
     ),
   },
@@ -323,11 +340,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Kafka-API-compatible, single binary (no JVM or ZooKeeper), thread-per-core; same partition, offset and
-        consumer-group model, so every lesson here carries over. Licence matters for a build-vs-buy decision: older docs
-        describe the Community Edition under the Business Source License; current docs call it the Redpanda Community
-        Edition License (free in production up to 50 cores across the organisation, and from 26.3 more than 50 cores
-        without a licence counts as an enterprise feature). Read the licence in the repo before committing to it.
+        Drop-in Kafka-API broker written in C++ as a single binary (no JVM garbage-collection pauses or ZooKeeper), using
+        a thread-per-core architecture for lower tail latency. Because it keeps Kafka’s exact partition, offset, and
+        consumer-group model, every lesson in this chapter applies verbatim. Check licensing before a build-vs-buy
+        decision: older docs cite the Business Source License, while current docs govern Community Edition under the
+        Redpanda Community Edition License (free in production up to 50 cores across your organisation; from v26.3,
+        exceeding 50 cores without a commercial licence is an enterprise feature). Always verify the repo licence file
+        before committing.
       </>
     ),
   },
@@ -347,23 +366,23 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Inference request queues',
-    text: 'An LLM gateway with a batch lane and a real-time lane is a priority-queue problem (see M06). Queue depth (not CPU) is the autoscaling signal, because a GPU worker at 100% is normal and a growing queue is the symptom. Lag age is time-in-queue, which adds directly to time-to-first-token.',
+    text: 'An LLM gateway serving both background batch jobs and interactive user prompts is a priority-queue isolation problem (expanded in M06). Autoscale on queue depth or lag age rather than GPU utilisation: a healthy GPU worker sits near 100% utilisation by design, whereas rising queue age adds directly to user-visible time-to-first-token (TTFT).',
   },
   {
     concept: 'Visibility timeouts vs long agent runs',
-    text: 'An agent task that runs 8 minutes on a queue with a 30 s visibility timeout is delivered to a second worker and executes its tool calls twice (double emails, double charges). The fix is heartbeat extension plus idempotency keys on every tool call, the same at-least-once rule as consumer offsets.',
+    text: 'If an autonomous agent task runs for 8 minutes on a queue with a 30-second visibility timeout, the broker assumes the worker died after 30 s and hands the same task to a second worker—causing duplicate tool calls (double emails, double API charges). Fix it the same way as at-least-once consumers: extend the lock with heartbeats and require idempotency keys on every tool side effect.',
   },
   {
     concept: 'Embedding / indexing pipelines',
-    text: 'Documents flow log → chunk → embed → vector store. A poison document (huge PDF, bad encoding) stalls its partition unless there is a DLQ; retention is the re-embedding budget: changing the embedding model means replaying the source log through the new model, so a 24 h retention makes the model change impossible without a full re-crawl.',
+    text: 'RAG ingestion typically runs log → chunker → embedder → vector store. One poison document (a corrupt 200 MB PDF or invalid UTF-8) stalls its entire partition unless bounded retries park it in a DLQ. Meanwhile, topic retention is your re-embedding budget: switching embedding models requires replaying raw documents through the new model, so 24 h retention forces a slow full re-crawl from source storage.',
   },
   {
     concept: 'Training and eval data feeds',
-    text: 'A data-loader’s checkpoint stores per-partition offsets; resume-after-crash is exactly consumer offset commit, and duplicates in a training epoch are the at-least-once duplicates here. Eval pipelines replay a fixed log slice against candidate models, which needs seekable, retained, ordered data.',
+    text: 'A distributed data-loader’s checkpoint stores per-partition offsets so training can resume cleanly after a spot-instance crash—exact consumer offset semantics—and re-read batches after a crash are the same at-least-once duplicates. Offline eval suites need to replay a fixed, ordered log slice identically against multiple candidate models, which requires retained, seekable logs.',
   },
   {
     concept: 'Token streaming and traces',
-    text: 'Per-session ordering matters (tokens, tool events, trace spans), so session id is the partition key; a “whale” session is the hot-key case from M01, and slow downstream trace storage appears as lag on the observability topic.',
+    text: 'LLM trace spans, tool invocations, and streamed tokens must arrive in per-session order, making session_id the natural partition key. One runaway “whale” agent session creates consumer-side key skew (the hot-key problem from M01), and a slow trace storage sink shows up immediately as growing lag age on the observability topic.',
   },
 ];
 
@@ -457,19 +476,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Durability',
     comment: (
       <>
-        <code>acks=all</code> means <em>all in-sync replicas</em>, and the ISR is allowed to be just the leader. With the
-        default <code>min.insync.replicas=1</code>, if two followers fall behind (a slow disk, an AZ blip) the ISR becomes{' '}
-        <code>{'{leader}'}</code> and the producer is acked after one copy. A leader crash then loses every acknowledged
-        order from the last up-to-30 s (<code>replica.lag.time.max.ms</code>): at 20k events/s over 6 brokers that is
-        roughly 3,300 orders/s × 30 s ≈ 100k lost orders, with no error anywhere. “Always durable” is false.
+        <code>acks=all</code> waits for <em>all currently in-sync replicas</em>—not all 3 configured replicas—and the ISR
+        is allowed to shrink down to just the leader. With Kafka’s default <code>min.insync.replicas=1</code>, if two
+        followers fall behind (a slow disk or AZ hiccup), the ISR drops to <code>{'{leader}'}</code> and the broker
+        acknowledges writes after persisting a single copy. If that leader crashes, every acknowledged order from the
+        unreplicated window (up to 30 s, controlled by <code>replica.lag.time.max.ms</code>) vanishes silently: at 20k
+        events/s across 6 brokers, that is roughly 3,300 orders/s × 30 s ≈ 100k lost orders with zero errors logged.
+        “Always durable” is false.
       </>
     ),
     fix: (
       <>
-        Set <code>min.insync.replicas=2</code> with RF=3 and <code>acks=all</code> (keep <code>enable.idempotence</code>);
-        accept that writes are rejected with <code>NotEnoughReplicas</code> if two replicas are lost, and make producers
-        buffer or fail loudly. Decide per topic: orders choose durability over availability; clickstream may not. Alert on
-        under-min-ISR partitions.
+        Set <code>min.insync.replicas=2</code> alongside RF=3 and <code>acks=all</code> (keeping{' '}
+        <code>enable.idempotence</code> enabled). When two replicas fail, the broker rejects new writes with{' '}
+        <code>NotEnoughReplicasException</code> instead of silently risking data—so producers must buffer locally or fail
+        loudly. Make this a conscious per-topic choice (orders choose durability over availability; non-critical
+        clickstream may choose the reverse) and alert immediately on under-min-ISR partitions.
       </>
     ),
   },
@@ -480,19 +502,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Delivery semantics',
     comment: (
       <>
-        Auto-commit fires inside <code>poll()</code> and commits the offsets of records <em>returned</em>, not records{' '}
-        <em>finished</em>. Handing the batch to a worker pool means up to 500 records per consumer (plus whatever is queued
-        in the pool) are marked consumed while still in memory; a pod OOM or deploy loses them silently, which is
-        at-most-once for an order pipeline. The pool also reorders events for the same order id, so “cancelled” can be
-        indexed before “created”.
+        <code>enable.auto.commit</code> fires on a 5-second timer inside <code>poll()</code> and commits the offsets of
+        records <em>returned by poll</em>, not records your workers actually <em>finished</em>. Handing a 500-record batch
+        to an async thread pool and calling <code>poll()</code> again marks those 500+ in-memory records as “consumed”
+        before indexing completes. Any pod crash, OOM kill, or rolling deploy drops them silently—turning an order
+        pipeline into accidental at-most-once delivery. Worse, an unkeyed worker pool processes events for the same{' '}
+        <code>order_id</code> concurrently, so “cancelled” can overwrite “created” out of order.
       </>
     ),
     fix: (
       <>
-        Disable auto-commit; commit after the batch is durably processed, per partition, only up to the highest contiguous
-        completed offset (Uber’s out-of-order commit tracker is the pattern). Use a pool keyed by partition or order id to
-        preserve per-key order. The consumer then becomes at-least-once, so make index writes idempotent (upsert by order id
-        and version) and size the duplicate window as <code>max.poll.records</code>.
+        Turn off auto-commit and commit manually <em>after</em> processing completes—tracking per partition the highest{' '}
+        <strong>contiguous</strong> completed offset (so offset 1045 is never committed while 1042 is still running; this
+        is Uber’s out-of-order commit-tracker pattern). If you parallelize inside a consumer, route work into per-key or
+        per-partition queues so one order’s events stay sequential. Because manual post-process commits give at-least-once
+        delivery, make search and fraud writes idempotent (upsert by <code>order_id</code> + <code>event_version</code>)
+        and size your worst-case duplicate window via <code>max.poll.records</code>.
       </>
     ),
   },
@@ -503,19 +528,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Failure isolation',
     comment: (
       <>
-        One malformed record (a schema-valid order with a null currency) will retry forever. The partition stops, 1/48 of
-        orders stop reaching fraud, and because the loop never calls <code>poll()</code> the consumer exceeds{' '}
-        <code>max.poll.interval.ms</code> (5 min default), is evicted, a rebalance pauses everyone, and the poison moves to
-        the next consumer. With 48/12 = 4 partitions per consumer, the whole group can be down in 12 × 5 min = an hour,
-        while CPU-based autoscaling sees idle pods and <em>scales down</em>.
+        A single permanently bad record (e.g., an Avro-valid order with a null currency) will fail forever. Blocking on
+        that record freezes its entire partition—halting 1/48 of all orders from reaching fraud. Because the retry loop
+        never returns to <code>poll()</code>, the consumer crosses <code>max.poll.interval.ms</code> (5 min default), gets
+        evicted by the broker, triggers a group rebalance that pauses other pods, and hands the poison partition to
+        another healthy consumer. With 48 partitions across 12 consumers (4 partitions each), the poison message walks
+        across the whole group in 12 × 5 min = 1 hour—meanwhile Kubernetes CPU autoscaling sees low CPU on stalled pods
+        and <em>scales the deployment down</em>.
       </>
     ),
     fix: (
       <>
-        Bound retries (3 with backoff, off the poll thread or using <code>pause()</code>), then route the record to a
-        dead-letter topic with the error and original coordinates, commit, and move on. Alert on DLQ rate and on{' '}
-        <em>per-partition</em> lag age, not just total lag; document the replay-from-DLQ procedure and that DLQ’d records
-        lose per-key order.
+        Cap retries (e.g., 3 attempts with backoff—executed off the poll thread or while calling <code>pause()</code> on
+        that partition so heartbeats/polls continue), then publish the failed payload plus error metadata and original
+        topic/partition/offset to a <strong>dead-letter topic (DLQ)</strong>, commit past it, and keep moving. Alert on
+        DLQ publish rate and on <em>max per-partition lag age</em> (not just group total lag), and document both the DLQ
+        replay runbook and the fact that parking a message breaks per-key ordering for that order.
       </>
     ),
   },
@@ -526,19 +554,21 @@ export const flaws: DesignFlaw[] = [
     category: 'Retention',
     comment: (
       <>
-        The doc has two incompatible plans. Retention of 24 h cannot rebuild an index: a rebuild needs the{' '}
-        <em>full history</em> of every live order, and even replaying one day is not free: 1.7B events/day at 20k/s, with
-        6k/s of spare consumer capacity, replays in ~3.3 days, longer than the 24 h retention that is simultaneously
-        deleting the data being replayed. Also, 24 h is the longest outage the consumers can survive; past that, unread
-        data is deleted and the consumer resets by <code>auto.offset.reset</code>. Storage savings: 20 MB/s × 3 × 86,400 s
-        ≈ 5 TB per day versus ~36 TB for 7 days, a rounding error against an incident.
+        The proposal mixes two incompatible requirements. A 24-hour retention window cannot rebuild a search index from
+        scratch—rebuilding requires the <em>full history</em> of every live order, not just yesterday’s updates. Even
+        replaying 24 hours takes longer than you think: 20k events/s × 86,400 s = 1.7B events; with 6k/s of spare consumer
+        capacity above live traffic, replaying one day takes ~3.3 days—meaning retention deletes the very segments you are
+        trying to replay before you finish. It also leaves only a 24 h outage deadline before unread data is deleted and{' '}
+        <code>auto.offset.reset</code> forces a gap or duplicate storm. Saving 20 MB/s × 3 × 86,400 s ≈ 5 TB/day vs ~36 TB
+        for 7 days is trivial compared to a data-loss incident.
       </>
     ),
     fix: (
       <>
-        Set retention to ≥ 7 days and alert at lag age = 25% of retention. For full rebuilds, snapshot the orders database
-        (or use a compacted topic / CDC, reserved for M19) and replay only the tail from the topic; budget replay time as{' '}
-        <code>window ÷ (capacity − live rate)</code> and test it.
+        Raise retention to ≥ 7 days and alert whenever lag age exceeds 25% of retention. For full index rebuilds, bootstrap
+        from a database snapshot (or a compacted topic / CDC pipeline—mechanics covered in{' '}
+        <code>mastery-19-stream-processing</code>) and replay only the recent tail from Kafka. Always verify replay speed
+        with <code>backlog ÷ (max capacity − live rate)</code> rather than assuming full capacity is free.
       </>
     ),
   },
@@ -598,26 +628,30 @@ export const estimate: EstimationExercise = {
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Consumers: per-consumer rate <code>1000/8 = 125 msgs/s</code>; target <code>0.6 × 125 = 75</code>;{' '}
-        <code>60,000 ÷ 75 = 800</code>. Partitions must be ≥ 800; with headroom round to 1,024 (2.5× not needed unless
-        growth is expected). Each consumer owns ~1 partition, so <strong>a poison pill stalls 1/800 of traffic</strong>,
-        and a crash pauses 800 partitions under eager.
+        Consumers: one single-threaded consumer processes <code>1,000 ms ÷ 8 ms = 125 msgs/s</code> at 100% utilisation.
+        Leaving 40% headroom (60% target) gives <code>0.6 × 125 = 75 msgs/s</code> per consumer, so you need{' '}
+        <code>60,000 ÷ 75 = 800</code> consumers. Because each partition can have at most one consumer in the group,
+        partitions must be ≥ 800 (round up to 1,024 for modest growth headroom). At ~1 partition per consumer,{' '}
+        <strong>one poison pill stalls 1/800 of traffic</strong>, and an eager rebalance pauses all 800 partitions.
       </li>
       <li>
-        Storage: <code>72 MB/s × 3 = 216 MB/s</code>; <code>× 259,200 s = 55.99M MB ≈ 56 TB</code>; provision at ≤ 70% disk
-        fill: 80 TB, i.e. ~2.7 TB per broker across 30 brokers.
+        Storage: raw ingress is <code>60,000 × 1.2 KB = 72 MB/s</code>; across 3 replicas that is <code>216 MB/s</code>.
+        Over 72 hours (<code>259,200 s</code>), total cluster storage is <code>55.99M MB ≈ 56 TB</code>. Provisioning at
+        ≤ 70% disk fill means ~80 TB raw (~2.7 TB per broker across 30 brokers).
       </li>
       <li>
-        Replay: <code>capacity = 800 × 125 = 100,000/s</code>, <code>spare = 40,000/s</code>,{' '}
-        <code>backlog = 60,000 × 86,400 = 5.18B</code>, <code>time = 129,600 s = 36 h</code>. Insight: replaying 1 day
-        takes 1.5 days, and the live stream keeps appending, so <strong>replay speed is spare capacity, not total
-        capacity</strong>. Mitigate with a temporary second consumer group (separate group, 2× the consumers) rather than
-        rewinding the live one.
+        Replay: at 100% capacity, 800 consumers handle <code>800 × 125 = 100,000 msgs/s</code>. Because live traffic
+        consumes <code>60,000/s</code> of that, only <code>40,000 msgs/s</code> of <strong>spare capacity</strong> is left
+        to drain the 24 h backlog (<code>60,000 × 86,400 = 5.18B</code> messages).{' '}
+        <code>5.18B ÷ 40,000 = 129,600 s = 36 hours</code>. Replaying 1 day takes 1.5 days—<strong>replay speed is set by
+        spare capacity, not total capacity</strong>. To finish faster without starving live traffic, spin up a temporary
+        second consumer group (with up to 2× the consumers on a separate offset).
       </li>
       <li>
-        At risk: <code>60,000 ÷ 30 = 2,000 msgs/s</code> led by the dead broker × <code>30 s</code> ={' '}
-        <code>60,000</code> acknowledged messages. With <code>min.insync.replicas=2</code>: 0 at risk, but produce is
-        rejected while the ISR is below 2.
+        At risk: each of the 30 brokers leads <code>60,000 ÷ 30 = 2,000 msgs/s</code>. With followers out of the ISR for
+        the <code>30 s</code> timeout window, a leader crash drops up to <code>2,000 × 30 = 60,000</code> acknowledged
+        messages. Switching to <code>acks=all</code> + <code>min.insync.replicas=2</code> drops data loss to 0, at the
+        cost of rejecting produce calls until a second replica rejoins the ISR.
       </li>
     </ol>
   ),
@@ -640,33 +674,34 @@ export const drills: DefendExercise[] = [
         criterion: 'Commit order',
         midLevel: '“Kafka has exactly-once.”',
         signal:
-          'Write-then-commit is at-least-once: a crash between the two redelivers up to max.poll.records.',
+          'Explains that write-then-commit is at-least-once: if a pod crashes or gets killed between the Postgres write and the offset commit, the next consumer re-reads up to max.poll.records (producing the duplicate shipments).',
         redFlag: '“Just commit more often.”',
       },
       {
         criterion: 'Lost order',
         midLevel: '“A broker bug.”',
         signal:
-          'A lost order implies a commit-before-process path somewhere: auto-commit with async handoff, or a commit in a finally/rebalance listener after a failed write.',
+          'Traces the missing order to a commit-before-process path—such as enable.auto.commit advancing offsets while records sat in an async worker pool, or a finally/rebalance callback committing offsets after a swallowed write error.',
       },
       {
         criterion: 'Idempotence',
         midLevel: '“A Redis SET of processed ids with TTL” (breaks when TTL < redelivery gap).',
         signal:
-          'Make the write idempotent: unique constraint on (order_id, event_version) and upsert; the side effect (shipment) keyed by the same id; dedup at the sink, since the commit and the DB write cannot be atomic.',
+          'Makes the downstream sink idempotent with a durable unique constraint on (order_id, event_version) + upsert and keys the external shipment API call by the same idempotency key—because offset commit and DB write are not atomic.',
       },
       {
         criterion: 'Boundary',
         signal:
-          'Names Kafka transactions / outbox as the cross-system alternative and defers them, without claiming they remove duplicates at external side effects.',
+          'Mentions Kafka transactions / transactional outbox as cross-system alternatives (deferred to M17/M19), without falsely claiming Kafka transactions deduplicate external HTTP calls like a shipping carrier.',
       },
       {
         criterion: 'Observability',
-        signal: 'A metric for redeliveries (offset regressions) and for DLQ rate.',
+        signal:
+          'Tracks duplicate-key conflict counts / offset regressions (when a consumer re-reads an already-seen offset) alongside DLQ publish rate.',
       },
     ],
     modelAnswer:
-      'Commit-after-write is at-least-once. A deploy without draining triggers a rebalance, and the uncommitted batch (up to max.poll.records) is redelivered to another consumer: that is the 400 duplicate shipments. The lost order came from an earlier path that committed before the write completed (auto-commit with a thread pool). The fix: manual commit after contiguous completion, an idempotent sink (unique constraint on order id + version, shipment keyed by the same id), graceful shutdown (close() commits and leaves the group; static membership for restarts), and an alert on duplicate-key conflicts.',
+      'Writing to Postgres and then committing the Kafka offset gives at-least-once delivery. During last week’s deploy, pods were killed without draining cleanly, triggering a rebalance; the uncommitted batch (up to max.poll.records) was redelivered to surviving pods and triggered 400 duplicate shipments. The single lost order a month ago came from an earlier commit-before-process bug—most commonly enable.auto.commit firing inside poll() while work was still queued in an async thread pool, or a rebalance listener committing an offset whose DB write failed. The fix: disable auto-commit, commit manually only up to the highest contiguous completed offset, make both the Postgres insert (unique constraint on order_id + event_version) and the carrier shipment call idempotent, drain cleanly on shutdown (close() commits and leaves the group, paired with static group membership to avoid unnecessary rebalances during quick restarts), and alert on duplicate-key conflicts and DLQ spikes.',
   },
   {
     id: 'mastery-05-logs-and-queues-sqs-or-kafka',
@@ -681,28 +716,28 @@ export const drills: DefendExercise[] = [
         criterion: 'Requirements first',
         midLevel: '“Kafka scales better.”',
         signal:
-          'Lists the properties that would force a log: replay, many independent consumers of the same stream, per-key ordering at volume, stream processing; finds none in the stated need.',
-        redFlag: 'Resume-driven technology choice; a FIFO queue for everything (per-group head-of-line blocking).',
+          'Identifies the specific properties that actually justify a log—retention-backed replay, multiple independent consumer groups reading the same stream, high-volume per-key ordering, or stateful stream joins—and shows none apply to independent background jobs.',
+        redFlag: 'Resume-driven technology choice; choosing SQS FIFO for everything (introducing per-group head-of-line blocking).',
       },
       {
         criterion: 'Ops cost',
         midLevel: '“MSK is managed so it’s easy.”',
         signal:
-          'Counts partitions, rebalances, offset management, upgrades, lag alerting, schema management, on-call; 300 msgs/s is one broker’s rounding error.',
+          'Points out that managed Kafka still leaves the team owning partition sizing, consumer-group rebalances, manual offset commit logic, lag-age alerting, schema compatibility, and broker upgrades—all for 300 msgs/s, which is a rounding error for SQS.',
       },
       {
         criterion: 'Failure handling',
         signal:
-          'SQS gives per-message retry, visibility timeout and a maxReceiveCount DLQ; a Kafka consumer needs all of that built (retry topic, DLQ, blocking-retry pitfalls).',
+          'Contrasts built-in queue ergonomics (SQS per-message visibility timeout, automatic retries, and maxReceiveCount DLQ routing) against Kafka, where one poison pill stalls its partition unless you build retry/DLQ machinery yourself.',
       },
       {
         criterion: 'Escape hatch',
         signal:
-          'Defines a trigger to revisit (a second consumer needs the same events, a need to replay, > N k msgs/s), and notes the outbox/CDC publisher can add a log later (M19).',
+          'Defines concrete triggers to revisit (multiple independent teams consuming the same domain events, mandatory historical replay, or > tens of thousands of ordered msgs/s) and notes SNS → SQS fan-out or an outbox/CDC bridge (M17/M19) provides a clean migration path later.',
       },
     ],
     modelAnswer:
-      'SQS standard + DLQ + idempotent handlers (keyed by job id), a visibility timeout above p99 handler time, and an alarm on ApproximateAgeOfOldestMessage. Revisit when the analytics team needs the same events: add SNS fan-out to SQS queues first, and a log only if replay is required.',
+      'Use SQS Standard + a dead-letter queue + idempotent ECS workers keyed by job_id, with the visibility timeout set above p99 job runtime and an alarm on ApproximateAgeOfOldestMessage. None of the stated workloads (invoices, thumbnails, CRM sync) need log replay, multi-group fan-out, or strict global ordering, and 300 msgs/s is effortless for SQS with zero brokers, partitions, or rebalances to operate. Even managed MSK still makes a 40-engineer team own partition counts, poison-pill isolation, and offset semantics. Revisit only when a second independent service (like analytics) needs the same event stream—first via SNS fan-out to separate SQS queues, and only moving to Kafka if multi-day replay or high-volume per-key ordering becomes a hard requirement.',
   },
   {
     id: 'mastery-05-logs-and-queues-one-partition-lag',
@@ -717,28 +752,28 @@ export const drills: DefendExercise[] = [
         criterion: 'Diagnose by shape',
         midLevel: '“Restart the consumer.”',
         signal:
-          'One partition, healthy consumer → head-of-line blocking (poison, slow external call, a stuck commit) or a hot key; differentiates by checking whether the consumer’s offset is moving, a thread dump, logs for the same exception, and the per-key distribution of the lag.',
+          'Recognises that lag concentrated on one partition with an alive, low-CPU consumer points to either head-of-line blocking (a poison pill, hung downstream HTTP call, or stuck offset commit) or extreme key skew. Distinguishes them by checking whether the committed offset is advancing, inspecting a thread dump and repeated error logs, and sampling keys on partition 31.',
       },
       {
         criterion: 'Deadline',
         midLevel: 'No deadline.',
         signal:
-          'Computes the retention cliff: lag age vs retention, e.g. oldest unread = 5 h, retention 24 h, so ~19 h before data is deleted; decides urgency from it.',
+          'Computes the retention cliff immediately by comparing the timestamp of the oldest unread message against topic retention (e.g., oldest unread is 5 h old on a 24 h retention topic → ~19 h before the broker deletes unread data), and extends topic retention temporarily if the cliff is close.',
       },
       {
         criterion: 'Safe fix',
         signal:
-          'Skipping the offset loses data: route the bad record to the DLQ (copy then seek past it) or hotfix the consumer; if a hot key, temporarily add a dedicated consumer for partition 31 or move work off-thread.',
+          'Avoids blindly skipping or resetting offsets (which drops data). For a poison pill, inspects the exact offset, copies the record to a DLQ, seeks partition 31 to committed+1, and documents the out-of-order key; for a hot key, isolates partition 31 on a dedicated consumer or moves slow enrichment off-thread while preserving per-key order.',
         redFlag: '“Reset the group offset” / reset to latest.',
       },
       {
         criterion: 'Prevention',
         signal:
-          'Per-partition lag-age alert (not total lag), a DLQ with bounded retries, max.poll.interval coherent with batch time, a runbook for skip-with-DLQ, and a load test with a poison record.',
+          'Replaces total-lag-only paging with max per-partition lag-age alerts (e.g., 25% of retention), adds bounded retries + a DLQ topic, aligns max.poll.interval.ms with batch processing time, writes a skip-with-DLQ runbook, and tests poison-pill injection in staging.',
       },
     ],
     modelAnswer:
-      'Check committed vs log-end offset and whether the committed offset moves. Find the offending record with kafka-console-consumer --partition 31 --offset <committed>. Copy it to the DLQ, seek/reset that group-partition to committed+1, and record the loss of order for that key. If the retention cliff is near, extend retention on the topic temporarily. Follow-up change: bounded retry + DLQ, and a per-partition lag-age alert.',
+      'First compare partition 31’s committed offset against its log-end offset (the newest appended offset) over 60 seconds to see whether it is completely frozen (poison pill or hung external call) or crawling slowly (hot key). Check consumer logs and a thread dump, then calculate the retention cliff from the oldest unread record’s timestamp vs. topic retention—if you are within hours of expiry, temporarily raise retention on the topic to buy time. If it is a poison pill, inspect the exact stuck record with kafka-console-consumer --partition 31 --offset <committed>, copy it safely to the DLQ, advance that group-partition offset to committed+1, and note the temporary per-key ordering break for that order. Follow up by adding bounded retries + automatic DLQ routing and alerting on max per-partition lag age instead of group-wide lag count.',
   },
 ];
 
@@ -761,23 +796,27 @@ export const mcq: MultipleChoiceExercise = {
       id: 'lost',
       text: 'Messages acknowledged while the ISR was {leader} can be lost.',
       correct: true,
-      explanation: 'With min.insync.replicas=1, acks=all only waited for the leader.',
+      explanation:
+        'Correct: acks=all only waits for replicas currently in the ISR. With min.insync.replicas=1, the broker allowed the leader alone to acknowledge writes, so crashing that leader loses them.',
     },
     {
       id: 'notenough',
       text: 'The producer received NotEnoughReplicasException during the shrink.',
-      explanation: 'Wrong: that requires min.insync.replicas ≥ 2.',
+      explanation:
+        'Wrong: the broker only rejects writes with NotEnoughReplicasException when the ISR size drops below min.insync.replicas (which requires setting it to at least 2).',
     },
     {
       id: 'impossible',
       text: 'Setting min.insync.replicas=2 would have made the ISR shrink impossible.',
-      explanation: 'Wrong: it makes producers fail instead; the ISR still shrinks.',
+      explanation:
+        'Wrong: min.insync.replicas cannot stop slow disks or network issues from shrinking the ISR—it only changes what happens next (rejecting writes instead of silently risking data loss).',
     },
     {
       id: 'rejected',
       text: 'With min.insync.replicas=2 those writes would be rejected rather than silently at risk.',
       correct: true,
-      explanation: 'Durability over availability: produce fails with NotEnoughReplicas while the ISR is below 2, and nothing acknowledged is lost.',
+      explanation:
+        'Correct: this is the durability-over-availability trade-off. Producers get NotEnoughReplicasException while ISR < 2, guaranteeing zero acknowledged writes are lost.',
     },
   ],
 };

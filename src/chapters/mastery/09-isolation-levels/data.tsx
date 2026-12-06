@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type {
   DefendExercise,
   DesignDoc,
@@ -9,114 +10,387 @@ import type {
 } from '@/components/lab';
 
 // ===========================================================================
+// §0 How the mechanics work (plain-English expandable cards)
+
+export type MechanicCategory = 'Isolation levels' | 'Anomalies & guards' | 'Retries & MVCC';
+
+export interface MechanicCard {
+  id: string;
+  category: MechanicCategory;
+  title: string;
+  subtitle: string;
+  definition: ReactNode;
+  example: ReactNode;
+  catchAtScale: ReactNode;
+}
+
+export const MECHANIC_CATEGORIES: readonly MechanicCategory[] = [
+  'Isolation levels',
+  'Anomalies & guards',
+  'Retries & MVCC',
+] as const;
+
+export const mechanicsCards: MechanicCard[] = [
+  {
+    id: 'read-committed',
+    category: 'Isolation levels',
+    title: 'Read Committed (RC)',
+    subtitle: 'Default in PostgreSQL and Oracle — stops dirty reads/writes, but not lost updates or read skew',
+    definition: (
+      <>
+        Read Committed makes two narrow guarantees: you never read uncommitted data from another transaction (
+        <strong>no dirty reads</strong>), and you never overwrite an uncommitted write because row write locks are held
+        until commit (<strong>no dirty writes</strong>). Crucially, every <code>SELECT</code> statement takes a fresh
+        point-in-time snapshot of whatever has committed right up to that statement, not the start of the transaction.
+      </>
+    ),
+    example: (
+      <>
+        <strong>Lost update:</strong> <code>TX_A</code> and <code>TX_B</code> both run{' '}
+        <code>SELECT remaining FROM budgets WHERE id = 7</code> and both see <code>1,000</code>. <code>TX_A</code>{' '}
+        subtracts <code>600</code> and writes <code>400</code>; <code>TX_B</code> subtracts <code>700</code> and writes{' '}
+        <code>300</code> over it. Both commit with zero errors, leaving <code>300</code> instead of rejecting the
+        overspend. <strong>Read skew:</strong> a report reads <code>acct_1</code> (<code>$500</code>) before a transfer
+        commits, then reads <code>acct_2</code> (<code>$0</code>) after the transfer debited <code>acct_2</code> and
+        credited <code>acct_1</code> — the report sees <code>$500</code> missing altogether.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Because RC is the default in Postgres and Oracle, any ORM pattern that loads an entity, mutates a field in
+        application memory, and saves it back silently drops updates whenever concurrent requests touch the same row
+        within the read-to-write window <code>T</code>.
+      </>
+    ),
+  },
+  {
+    id: 'snapshot-isolation-quirks',
+    category: 'Isolation levels',
+    title: 'Snapshot Isolation / Repeatable Read & engine quirks',
+    subtitle: 'One frozen snapshot per transaction — but “Repeatable Read” means different things per database',
+    definition: (
+      <>
+        Snapshot Isolation (SI) takes a single MVCC snapshot when a transaction runs its first query and serves every
+        subsequent read from that same frozen point in time, eliminating read skew. When two concurrent transactions try
+        to update the same row, true SI enforces <strong>first-updater-wins</strong>: the first committer succeeds and
+        the second aborts with a serialization error.
+      </>
+    ),
+    example: (
+      <>
+        Watch the exact same balance update across three engines (verified via Kleppmann’s Hermitage suite):
+        <br />• <strong>Postgres REPEATABLE READ (= true SI):</strong> <code>TX_A</code> and <code>TX_B</code> both
+        read <code>budget_7 = 1,000</code>; <code>TX_A</code> commits <code>400</code>; <code>TX_B</code>’s{' '}
+        <code>UPDATE</code> aborts with <code>SQLSTATE 40001</code> so nothing is lost.
+        <br />• <strong>MySQL InnoDB REPEATABLE READ:</strong> plain <code>SELECT</code> reads from the frozen
+        snapshot, but <code>UPDATE</code> silently reads the <em>latest committed row</em> and overwrites it without
+        aborting — lost updates still happen at MySQL’s default!
+        <br />• <strong>Oracle SERIALIZABLE (= SI):</strong> prevents lost updates via <code>ORA-08177</code>, yet is
+        not truly serializable and still allows multi-row write skew.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Teams assume the SQL label <code>REPEATABLE READ</code> or <code>SERIALIZABLE</code> guarantees the same
+        anomalies across engines. Migrating from Postgres to MySQL (or trusting Oracle’s level name) silently reopens
+        lost updates or write skew unless you test the engine’s real semantics.
+      </>
+    ),
+  },
+  {
+    id: 'lost-updates-guards',
+    category: 'Anomalies & guards',
+    title: 'Lost updates: Atomic UPDATE vs. FOR UPDATE vs. Version CAS',
+    subtitle: 'Three ways to protect a single row — and how each behaves when traffic concentrates on one key',
+    definition: (
+      <>
+        A lost update happens when two transactions read the same row, compute a new value in app code, and write it
+        back so the later write clobbers the earlier one. You can fix single-row lost updates without raising the global
+        isolation level by choosing one of three explicit SQL guards.
+      </>
+    ),
+    example: (
+      <>
+        Debiting <code>budget_7</code> (<code>remaining = 1,000</code>):
+        <br />• <strong>Atomic UPDATE:</strong>{' '}
+        <code>UPDATE budgets SET remaining = remaining - 600 WHERE id = 7 AND remaining &gt;= 600</code>. The database
+        reads, checks, and writes under one ~1 ms row lock — ceiling ≈ <code>1,000 commits/s</code> per hot row.
+        <br />• <strong>Pessimistic row lock (SELECT … FOR UPDATE):</strong> locks <code>budget_7</code> before app
+        code runs. Concurrent callers queue for the whole read-to-write window <code>T</code> (at <code>T = 50 ms</code>
+        , ceiling drops to <code>20 commits/s</code> on that row).
+        <br />• <strong>Optimistic version check (CAS):</strong> read <code>version = 5</code>, then run{' '}
+        <code>UPDATE budgets SET remaining = 400, version = 6 WHERE id = 7 AND version = 5</code>. The loser gets{' '}
+        <code>0 rows updated</code> and retries from scratch without holding a lock during app logic.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        <code>FOR UPDATE</code> turns a hot row into a lock convoy whose p99 wait explodes as utilization approaches
+        100%, while optimistic version checks turn hot-row contention into retry storms — and a version check only
+        protects the row you <em>write</em>, never other rows you merely <em>read</em>.
+      </>
+    ),
+  },
+  {
+    id: 'write-skew-phantoms',
+    category: 'Anomalies & guards',
+    title: 'Write skew & phantoms (and materializing conflicts)',
+    subtitle: 'When two transactions check the same condition, modify different rows, and break a multi-row rule',
+    definition: (
+      <>
+        <strong>Write skew</strong> happens when two transactions read an overlapping set of rows, verify an invariant,
+        and then write to <em>different</em> rows — so first-updater-wins never fires. A <strong>phantom</strong> is the
+        insert/delete version: a transaction queries a search condition, sees room under a limit, and another
+        transaction inserts a brand-new row that would have changed that query’s result.
+      </>
+    ),
+    example: (
+      <>
+        <strong>Write skew (on-call doctors):</strong> <code>shift_12</code> has Alice and Bob on call (
+        <code>count = 2</code>). Under Snapshot Isolation, <code>TX_A</code> and <code>TX_B</code> both count{' '}
+        <code>2</code>, then <code>TX_A</code> sets Alice off-call and <code>TX_B</code> sets Bob off-call. Both commit
+        and <code>0</code> doctors remain on call.
+        <br />
+        <strong>Phantom (tenant quota):</strong> <code>SELECT count(*) FROM projects WHERE tenant_id = 9 FOR UPDATE</code>{' '}
+        sees <code>9</code> existing rows, but <code>FOR UPDATE</code> <em>cannot lock rows that do not exist yet</em> —
+        two callers both insert project #10 and break the 10-project cap.
+        <br />
+        <strong>Fixes:</strong> InnoDB’s <strong>next-key gap locks</strong> block inserts into the index gap (at the
+        cost of gap-lock deadlocks when two txns hold the same gap and both try to insert). The portable SQL pattern is{' '}
+        <strong>materializing the conflict</strong>: lock or atomically increment a concrete parent row (
+        <code>tenants(id=9).project_count</code>) so every concurrent check contends on one existing row.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Adding a <code>version</code> column to the doctor or project row does nothing for write skew because each
+        transaction writes a different row. And in InnoDB, gap locks across wide index ranges cause surprise deadlocks
+        even between transactions inserting completely distinct keys.
+      </>
+    ),
+  },
+  {
+    id: 'serializable-2pl-ssi',
+    category: 'Isolation levels',
+    title: 'Serializable: 2PL vs. SSI',
+    subtitle: 'Guaranteed equivalent to running transactions one-by-one — via blocking locks (2PL) or dependency tracking (SSI)',
+    definition: (
+      <>
+        Serializability guarantees that concurrent transactions produce the same final state as if they had executed
+        serially one after another. Databases implement it in two very different ways: pessimistic{' '}
+        <strong>Two-Phase Locking (2PL)</strong>, where readers block writers and writers block readers, or optimistic{' '}
+        <strong>Serializable Snapshot Isolation (SSI)</strong>, where readers never block writers and conflicts abort at
+        commit.
+      </>
+    ),
+    example: (
+      <>
+        <strong>2PL (e.g. MySQL SERIALIZABLE):</strong> every plain <code>SELECT</code> takes a shared (<code>S</code>)
+        lock; writes require an exclusive (<code>X</code>) lock held until commit. When <code>TX_A</code> and{' '}
+        <code>TX_B</code> both read <code>budget_7</code> (both hold <code>S</code>) and then try to update it (both
+        request <code>X</code>), neither can proceed — an <strong>S→X upgrade deadlock</strong> until the deadlock
+        detector kills one (immediately in InnoDB; after <code>1 s</code> default <code>deadlock_timeout</code> in
+        Postgres).
+        <br />
+        <strong>SSI (Postgres SERIALIZABLE):</strong> transactions read from lock-free MVCC snapshots while Postgres
+        tracks lightweight <strong>SIREAD predicate locks</strong> to spot read-write dependency cycles (
+        <code>TX_A</code> read what <code>TX_B</code> modified and vice versa). When a dangerous cycle appears, Postgres
+        aborts one transaction with <code>SQLSTATE 40001</code>.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        SSI’s catch is <strong>false positives</strong>: it aborts on dangerous dependency <em>structures</em> even when
+        the actual values would not have broken the rule (e.g., 5 doctors on call, 2 go off-call). Worse, if a query
+        lacks an index on the <code>WHERE</code> column (sequential scan) or exceeds{' '}
+        <code>max_pred_locks_per_transaction</code>, SIREAD locks coarsen to page or table level (effective{' '}
+        <code>K = 1</code>), aborting unrelated writers across the whole table.
+      </>
+    ),
+  },
+  {
+    id: 'retries-amp-rechecks',
+    category: 'Retries & MVCC',
+    title: 'Whole-txn retries, amplification & RC statement rechecks',
+    subtitle: 'Why you must retry from BEGIN, how aborts multiply DB load, and EvalPlanQual vs. CockroachDB',
+    definition: (
+      <>
+        When Snapshot Isolation or SSI aborts a transaction (<code>SQLSTATE 40001</code> in Postgres/CockroachDB,{' '}
+        <code>ORA-08177</code> in Oracle, deadlock <code>1213</code> in MySQL), the database is telling you that the
+        earlier reads in that transaction are stale. You must <code>ROLLBACK</code> and replay the{' '}
+        <strong>entire transaction from BEGIN</strong> — never just the failed statement — with jittered backoff and no
+        external side effects (emails, webhooks, payment calls) inside the transaction block.
+      </>
+    ),
+    example: (
+      <>
+        <strong>Retry amplification:</strong> if <code>r = 80%</code> of attempts abort on a hot row and clients retry
+        up to <code>R = 5</code> times, each caller submits{' '}
+        <code>(1 − 0.8⁶) / (1 − 0.8) ≈ 3.7</code> DB executions — nearly 4× the load — while that single hot row still
+        commits at most <code>1,000 / T</code> winners per second.
+        <br />
+        <strong>Read Committed rechecks (EvalPlanQual vs. CRDB):</strong> when a concurrent commit modifies a row
+        mid-statement under RC, Postgres uses <strong>EvalPlanQual (EPQ)</strong> to re-fetch and re-evaluate just that
+        locked tuple (which can miss newly-qualifying rows in complex updates/joins). CockroachDB avoids EPQ by rolling
+        the individual statement back to an internal savepoint and retrying it cleanly on a fresh snapshot.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Turning on <code>SERIALIZABLE</code> without a battle-tested whole-transaction retry wrapper turns transient
+        contention into user-facing 500s; retrying without jittered backoff or a hot-row redesign melts database CPU
+        while goodput stays pinned at one winner per window <code>T</code>.
+      </>
+    ),
+  },
+  {
+    id: 'mvcc-horizon-xid',
+    category: 'Retries & MVCC',
+    title: 'MVCC horizon pinning, dead tuples & XID wraparound',
+    subtitle: 'Readers do not block writers — they block garbage collection, until bloat or XID exhaustion halts writes',
+    definition: (
+      <>
+        Under Multi-Version Concurrency Control (MVCC), an <code>UPDATE</code> or <code>DELETE</code> does not erase the
+        old row immediately; it writes a new version tagged with transaction IDs (<code>xmin</code>/<code>xmax</code>)
+        so older open snapshots can still see the previous state. Background cleanup (Postgres <code>autovacuum</code>,
+        InnoDB purge) can only reclaim dead versions older than the <strong>oldest active snapshot</strong> anywhere on
+        the primary (including replicas with <code>hot_standby_feedback = on</code>).
+      </>
+    ),
+    example: (
+      <>
+        Open a 6-hour <code>REPEATABLE READ</code> month-end export (or leave a bug-ridden session{' '}
+        <code>idle in transaction</code>, or hold a txn open across a 5-second LLM API call) while the primary runs{' '}
+        <code>400 writes/s</code> across <code>200</code> hot rows. Vacuum is pinned for all 6 hours:
+        <br />• <code>400 × 21,600 s = 8.64M</code> dead row versions pile up (<code>~43,200</code> dead versions per
+        hot row). Every OLTP read must walk dead tuple chains, stretching simple reads from sub-millisecond to tens of
+        milliseconds.
+        <br />• In Postgres, transaction IDs (XIDs) are 32-bit counters (<code>~2.147B</code> usable before wraparound).
+        If a pinned horizon stops <code>VACUUM FREEZE</code> from advancing <code>age(datfrozenxid)</code>, Postgres
+        hits its 3M-XID safety margin and <strong>refuses all new writes</strong> to prevent silent data corruption
+        (Sentry’s July 2015 outage).
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Long analytical reads, abandoned logical replication slots, and slow external RPC/LLM calls inside transactions
+        all silently pin the MVCC horizon. Set <code>idle_in_transaction_session_timeout</code>, move exports to
+        replicas without feedback (or CDC), and alert on oldest <code>backend_xmin</code> age and{' '}
+        <code>age(datfrozenxid)</code> long before wraparound.
+      </>
+    ),
+  },
+];
+
+// ===========================================================================
 // §1 anomaly table
 
 export const anomalies = [
   {
     name: 'Lost update',
-    shape: 'Two txns read the same row, both write a value computed from the read; one write disappears',
+    shape: 'Two txns read the same row, compute a new value in app code, and both write back; the second write silently overwrites the first',
     allowed: 'Postgres RC, Oracle RC, MySQL RR (default) (verified via Hermitage)',
-    bug: 'ORM balance = balance - x; save()',
-    fix: 'Atomic UPDATE … SET x = x - :d, SELECT … FOR UPDATE, or a version check',
+    bug: 'ORM balance = balance - x; save() drops one debit with zero errors',
+    fix: 'Atomic UPDATE … SET x = x - :d, SELECT … FOR UPDATE, or an optimistic version check',
   },
   {
     name: 'Read skew',
-    shape: 'One txn reads two rows at different moments and sees a state that never existed',
+    shape: 'One txn reads two related rows at different moments (under separate per-statement snapshots) and sees a split-second state that never existed',
     allowed: 'RC everywhere',
-    bug: 'Backup or report sees money in neither account mid-transfer',
-    fix: 'Snapshot isolation (one snapshot per txn)',
+    bug: 'Backup or financial report sees $500 missing from both accounts mid-transfer',
+    fix: 'Snapshot isolation (one frozen MVCC snapshot for the whole txn)',
   },
   {
     name: 'Write skew',
-    shape: 'Two txns read an overlapping set, then each writes a different row; the cross-row invariant breaks',
+    shape: 'Two txns read an overlapping set of rows, check a multi-row rule, then each updates a different row so single-row conflict checks never fire',
     allowed: 'RC and snapshot isolation (Postgres RR, Oracle SERIALIZABLE, MySQL RR) (verified via Hermitage)',
-    bug: '"At least one doctor on call": both go off call',
-    fix: 'SSI / 2PL serializable, FOR UPDATE on the rows read, or materialize the invariant in one row',
+    bug: '“At least one doctor on call”: both see 2 on call and both take themselves off',
+    fix: 'SSI / 2PL serializable, FOR UPDATE on the rows read, or materialize the invariant in one parent row',
   },
   {
     name: 'Phantom',
-    shape: "A txn's search result would change because another txn inserted a matching row",
+    shape: 'A txn checks a search query (e.g. count < 10) and acts on it, while a concurrent txn inserts a new matching row that didn’t exist to be locked',
     allowed: 'RC and SI; FOR UPDATE cannot lock rows that do not exist yet',
-    bug: '"Max 10 projects per tenant" exceeded',
-    fix: 'Materialize the conflict (counter row / constraint), range locks (InnoDB next-key), or serializable',
+    bug: '“Max 10 projects per tenant” exceeded when two creates both count 9',
+    fix: 'Materialize the conflict (parent counter row / unique constraint), range locks (InnoDB next-key), or serializable',
   },
 ];
 
 export const mechanisms = [
   {
-    title: 'Pessimistic (2PL, FOR UPDATE)',
-    text: 'Hold locks until commit. Cost is waiting (lock-wait p99, convoys behind a hot row) and deadlocks (shared-lock upgrade: two readers both want to write).',
+    title: 'Pessimistic (2PL, SELECT … FOR UPDATE)',
+    text: 'Acquire row or range locks before modifying data and hold them until commit so conflicting transactions wait their turn. The price is blocking latency (lock-wait p99 spikes and convoys behind a hot row) plus deadlocks (especially S→X shared-lock upgrades when two readers both try to write the same row).',
   },
   {
     title: 'Optimistic (SI first-updater-wins, SSI, version columns, OCC)',
-    text: 'Let txns run, detect conflict at write or commit time, abort the loser. Cost is aborts and re-execution, which compound under contention.',
+    text: 'Let concurrent transactions run without blocking reads, detect conflicting writes or read-write cycles at write/commit time, and abort the loser. Fast when contention is rare; under hot-row contention, aborts and whole-transaction retries compound into CPU-burning retry storms.',
   },
 ];
 
 export const naive = [
   {
     claim: '“It’s in a transaction, so it’s safe.”',
-    why: 'Under Read Committed, BEGIN; SELECT balance; UPDATE balance = :new; COMMIT is exactly the lost-update race. The transaction gives atomicity, not isolation from the other transaction doing the same thing.',
+    why: 'Under Read Committed (the default in Postgres and Oracle), BEGIN; SELECT balance; UPDATE balance = :new; COMMIT is the textbook lost-update race. A transaction guarantees all-or-nothing atomicity on crash, not isolation from another transaction reading the exact same starting value in parallel.',
   },
   {
     claim: '“Repeatable Read means the same thing everywhere.”',
-    why: 'Postgres RR is snapshot isolation and aborts the second updater; MySQL InnoDB RR reads from a snapshot but its UPDATE reads the latest committed row, so a read-modify-write still loses an update (verified, Hermitage: P4 not prevented at InnoDB RR); Oracle has no RR and its SERIALIZABLE is snapshot isolation (verified, Hermitage). Jepsen found Postgres RR is SI, not the repeatable read most formalizations describe, and the docs did not say so (verified).',
+    why: 'SQL level names hide radically different engine mechanics. Postgres RR is true snapshot isolation and aborts the second updater; MySQL InnoDB RR serves plain SELECTs from a snapshot but runs UPDATE against the latest committed row without aborting, so an ORM read-modify-write still loses updates (verified, Hermitage: P4 lost update not prevented at InnoDB RR); Oracle has no RR level and its “SERIALIZABLE” is actually snapshot isolation (verified, Hermitage). Jepsen also noted that Postgres RR is SI rather than the textbook locking definition, and docs historically blurred the distinction (verified).',
   },
   {
     claim: '“Snapshot isolation is serializable.”',
-    why: 'It prevents lost updates and read skew but not write skew: two txns read the same set, write different rows, and both commit. Version columns on the rows you write do not help, because the rows you read are the ones that changed.',
+    why: 'Snapshot isolation stops lost updates on a single row and prevents read skew, but it allows write skew: two transactions read the same overlapping set (e.g., two active approvers), update two different rows, and both commit because first-updater-wins only checks same-row write-write collisions. Adding a version column on the row you write does not help either, because the conflict is on the other rows you read.',
   },
   {
     claim: '“SELECT … FOR UPDATE fixes races.”',
-    why: 'It locks rows that exist. A check-then-insert (“fewer than 10 projects?”) has nothing to lock; both txns see 9 and both insert. InnoDB’s next-key gap locks do block the insert under RR, at the price of gap-lock deadlocks (unverified detail; mechanism verified in MySQL docs).',
+    why: 'FOR UPDATE can only lock rows that already exist in the table. In a check-then-insert phantom race (“fewer than 10 projects for tenant 9?”), there is no 10th row yet to lock, so both transactions count 9 and both insert. InnoDB’s next-key gap locks do block the competing insert under RR by locking the index range gap, but two transactions can hold the same gap lock simultaneously and deadlock when both try to insert (mechanism verified in MySQL docs).',
   },
   {
     claim: '“Just turn on SERIALIZABLE.”',
-    why: 'Correct, and now every write transaction can fail with SQLSTATE 40001 and must be retried from the beginning (verified, Postgres docs). Under contention the abort probability approaches 1; with R retries each request costs up to R + 1 executions, and a single hot row commits about one txn per transaction window no matter how much you retry. SSI also aborts txns that would not actually have broken anything (it detects dangerous structures, not bad values), more so when predicate locks are coarsened to page or relation level (verified, Postgres docs).',
+    why: 'It eliminates lost updates, write skew, and phantoms, but now every write transaction can abort with SQLSTATE 40001 and must be retried from BEGIN (verified, Postgres docs). On a hot row, abort probability approaches 1: with R retries each request costs up to R + 1 DB executions, yet the row still commits at most ~1 winner per transaction window T. Postgres SSI also produces false-positive aborts because it flags dangerous read/write dependency structures rather than checking values — and missing indexes or exceeded predicate-lock limits coarsen SIREAD locks to page or full-table level (verified, Postgres docs).',
   },
   {
     claim: '“Long read-only transactions are free under MVCC.”',
-    why: 'Readers don’t block writers, but every version newer than the oldest open snapshot must be kept. A 6 h report or an abandoned idle in transaction session stops vacuum/purge; hot rows accumulate long version chains, indexes bloat, and in Postgres the oldest XID age grows towards the wraparound protection that makes the database refuse writes (verified, Sentry 2015).',
+    why: 'Readers never block writers directly, but MVCC must preserve every row version modified after the oldest open snapshot began. A 6-hour month-end report or a forgotten idle-in-transaction session pins the cleanup horizon so Postgres autovacuum (or InnoDB purge) cannot reclaim dead tuples: hot rows grow long version chains that slow OLTP reads, indexes bloat, and in Postgres XID age climbs toward the ~2.1B wraparound protection threshold that halts all writes (verified, Sentry 2015).',
   },
   {
     claim: '“Retry the statement that failed.”',
-    why: 'A serialization failure invalidates everything the transaction read. Retrying only the last UPDATE re-applies a decision made on stale reads. Retry the whole transaction, and keep side effects (emails, HTTP calls) outside it.',
+    why: 'A serialization error (40001) means the transaction’s earlier reads are no longer consistent with committed state. Re-running only the final UPDATE applies an application decision calculated from stale data, quietly committing the exact bug SERIALIZABLE was meant to prevent (and Postgres rejects further statements in an aborted transaction anyway without a savepoint). Always ROLLBACK, retry the entire transaction from BEGIN, and keep external side effects (emails, webhooks, HTTP calls) outside the transaction.',
   },
 ];
 
 export const tradeoffs = [
   {
-    title: 'Weak isolation + targeted fixes vs serializable everywhere',
-    mid: '“Use SERIALIZABLE” or “use a transaction”.',
+    title: 'Weak isolation + targeted fixes vs. serializable everywhere',
+    mid: '“Use SERIALIZABLE everywhere” or “just wrap it in a transaction”.',
     signal:
-      'Lists the app’s invariants, classifies each transaction (single-row RMW → atomic update; multi-row invariant → FOR UPDATE on the read set or materialized conflict; complex predicates → SERIALIZABLE on those txns only), and keeps the default level for the rest. Knows the engine’s actual default and what it permits (Hermitage table), and that ACIDRain found most real e-commerce races were scope bugs (no transaction around the check and the write) rather than level bugs (verified: 17 of 22 scope-based).',
+      'Inventories each business invariant and applies the cheapest safe guard per path: single-row RMW → atomic UPDATE … WHERE; multi-row check over existing rows → FOR UPDATE on the read set or a materialized conflict row; complex multi-row predicates → SERIALIZABLE only on those transactions with whole-txn retries, keeping the default level everywhere else. Knows each engine’s real default (Hermitage) and that ACIDRain found most real e-commerce exploits were scope bugs (missing transactions around check + write) rather than level bugs (verified: 17 of 22 scope-based).',
   },
   {
-    title: 'Pessimistic (wait) vs optimistic (abort) under contention',
-    mid: '“Optimistic is faster.”',
+    title: 'Pessimistic (wait) vs. optimistic (abort) under contention',
+    mid: '“Optimistic is always faster because it doesn’t lock.”',
     signal:
-      'Optimistic wins when conflicts are rare (p = 1 − e^(−λT/K) small); as λT/K grows, aborts amplify load by 1/(1 − p) and wasted work grows, while pessimistic locking turns contention into queueing with a bounded per-row ceiling 1/h and risks deadlocks. The real lever is T (keep transactions short; never hold one across a network call or an LLM call) and K (spread the hot row: split counters, atomic in-place updates).',
+      'Optimistic concurrency wins when overlap p = 1 − e^(−λT/K) is small; as λT/K grows, aborts multiply DB load by 1/(1 − p) and waste CPU on rolled-back work, while pessimistic locking converts contention into bounded queueing (per-row ceiling 1/h) at the cost of tail wait latency and deadlocks. The real engineering levers are shrinking T (keep transactions short; never hold one across a network or LLM call) and growing K (eliminate single hot rows via atomic increments or sharded counters).',
   },
   {
-    title: 'Snapshot consistency vs MVCC garbage',
-    mid: '“Run the report in a repeatable-read transaction for a consistent snapshot.”',
+    title: 'Snapshot consistency vs. MVCC garbage',
+    mid: '“Run the 6-hour report in a REPEATABLE READ transaction so the numbers match.”',
     signal:
-      'Knows the snapshot pins the horizon on the primary, so runs long reads on a replica without hot_standby_feedback (accepting query cancellations), or exports a snapshot and streams it, or uses CDC to a warehouse; sets idle_in_transaction_session_timeout and statement timeouts; alerts on age(datfrozenxid), oldest backend_xmin and InnoDB history list length.',
+      'Recognizes that a long snapshot on the primary pins the vacuum/purge horizon for the entire database. Routes long exports to a read replica with hot_standby_feedback = off (accepting occasional query cancellations instead of bloating the primary), exports a snapshot for parallel short-txn paging, or feeds a warehouse via CDC. Enforces idle_in_transaction_session_timeout and statement timeouts, and alerts on age(datfrozenxid), oldest backend_xmin, and InnoDB undo history list length.',
   },
 ];
 
 export const lenses = [
   {
     lens: 'FAANG',
-    text: 'Serializable at scale (Spanner, CockroachDB, Postgres SSI) is correct by default and moves the cost to abort and retry rates; on a hot row the abort rate goes to 1 and committed throughput collapses to about one winner per transaction window, so the fix is data-model redesign, not a stronger level.',
+    text: 'Serializable at scale (Spanner, CockroachDB, Postgres SSI) makes invariants safe by default and shifts the bottleneck to abort and retry rates; on a single hot row, aborts approach 100% and committed throughput collapses to ~1 winner per window T, so the real fix is data-model redesign, not a stronger isolation level.',
   },
   {
     lens: 'Data / Infra',
-    text: 'An MVCC snapshot is a promise to keep old versions; a 6 h report or a forgotten idle in transaction session pins the vacuum/purge horizon, version chains grow, reads slow down, and in Postgres XID age marches towards the wraparound write shutdown (Sentry 2015).',
+    text: 'Every open MVCC snapshot is a contract forcing the database to keep old row versions; a 6 h export or forgotten idle-in-transaction session pins the vacuum/purge horizon, version chains lengthen, OLTP reads degrade, and in Postgres XID age marches toward the wraparound write shutdown (Sentry 2015).',
   },
   {
     lens: 'SaaS',
-    text: 'Postgres and Oracle default to Read Committed, MySQL to a Repeatable Read that still loses updates; an ORM load → mutate → save loses updates silently. Atomic UPDATE, FOR UPDATE, a version column, or SERIALIZABLE with a retry wrapper each fix it at a different cost.',
+    text: 'Postgres and Oracle default to Read Committed, and MySQL defaults to a Repeatable Read that still loses updates; an ORM load → mutate → save silently drops debits. Atomic UPDATE, FOR UPDATE, a version column, or targeted SERIALIZABLE with a whole-txn retry wrapper each solve it with a distinct latency/abort profile.',
   },
 ];
 
@@ -152,12 +426,15 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Same isolation semantics as community Postgres: RC default; REPEATABLE READ is snapshot isolation (Jepsen 2020) and
-        aborts the second updater with “could not serialize access due to concurrent update”; SERIALIZABLE is SSI and can
-        also fail with “read/write dependencies among transactions” <em>(verified, PG docs)</em>. Read replicas with{' '}
-        <code>hot_standby_feedback = on</code> hold back the writer’s vacuum horizon, so a long report on a replica bloats
-        the primary <em>(unverified for Aurora’s storage layer; standard behaviour on RDS)</em>. Alert on{' '}
-        <code>age(datfrozenxid)</code>, oldest <code>backend_xmin</code>, <code>idle in transaction</code> sessions and
+        Identical isolation semantics to community Postgres: Read Committed by default; <code>REPEATABLE READ</code> is
+        true snapshot isolation (Jepsen 2020) and enforces first-updater-wins by aborting the second concurrent updater
+        with “could not serialize access due to concurrent update”; <code>SERIALIZABLE</code> adds SSI predicate
+        tracking and can also abort on “read/write dependencies among transactions” <em>(verified, PG docs)</em>. Watch
+        out for read replicas with <code>hot_standby_feedback = on</code> — they tell the primary not to vacuum rows the
+        replica is still reading, so a long analytical query on a replica can still pin vacuum and bloat the primary{' '}
+        <em>(unverified for Aurora’s storage layer; standard behaviour on RDS)</em>. Alert on{' '}
+        <code>age(datfrozenxid)</code> (how close the oldest unfrozen XID is to wraparound), oldest{' '}
+        <code>backend_xmin</code> (oldest open snapshot), <code>idle in transaction</code> sessions, and stalled
         replication slots.
       </>
     ),
@@ -179,13 +456,16 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        InnoDB defaults to REPEATABLE READ; consistent reads use the snapshot from the first read, while{' '}
-        <code>UPDATE</code>, <code>DELETE</code> and locking reads use “the most recent state” with next-key/gap locks{' '}
-        <em>(verified, MySQL 8.4 docs)</em>. Lost update at the default level is not prevented{' '}
-        <em>(verified, Hermitage)</em>. MySQL’s own docs warn that mixing the two in one transaction gives two inconsistent
-        table states and that “typically … you want SERIALIZABLE” <em>(verified)</em>. Many teams switch to READ COMMITTED to
-        cut gap-lock deadlocks; that keeps lost updates possible. Aurora replicas’ isolation options differ from the writer{' '}
-        <em>(unverified)</em>.
+        InnoDB defaults to <code>REPEATABLE READ</code>, which is a hybrid: plain consistent <code>SELECT</code>s read
+        from the transaction’s initial MVCC snapshot, whereas <code>UPDATE</code>, <code>DELETE</code>, and locking
+        reads bypass the snapshot to read “the most recent committed state” while taking next-key/gap locks{' '}
+        <em>(verified, MySQL 8.4 docs)</em>. Because the <code>UPDATE</code> does not abort when the row changed since
+        your earlier <code>SELECT</code>, lost updates are still possible at the default level{' '}
+        <em>(verified, Hermitage)</em>. MySQL’s own docs warn that mixing snapshot reads and locking writes in one
+        transaction exposes two inconsistent table views and that “typically … you want SERIALIZABLE”{' '}
+        <em>(verified)</em>. Many teams drop to <code>READ COMMITTED</code> to eliminate gap-lock deadlocks; that
+        reduces lock contention but keeps ORM lost updates possible. Aurora replicas’ isolation options differ from the
+        writer <em>(unverified)</em>.
       </>
     ),
   },
@@ -206,11 +486,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        No interactive transactions: the whole read set and write set go in one request, so T (read-to-write window)
-        collapses to the request latency. Lost updates are avoided with <code>ConditionExpression</code> on a version
-        attribute or with <code>UpdateExpression ADD/SET x = x + :d</code> (atomic). Conflicting transactions are cancelled
-        rather than queued <em>(unverified details and limits)</em>. A hot item still caps at one partition’s write
-        throughput (M01, not re-matrixed). “Default blocks lost update: yes” applies only with a condition expression.
+        No multi-round-trip interactive transactions: your entire read/condition set and write set travel in a single API
+        call, collapsing the conflict window <code>T</code> down to request execution latency. Single-item lost updates
+        are prevented with a <code>ConditionExpression</code> checking a version attribute (optimistic CAS) or an atomic{' '}
+        <code>UpdateExpression</code> (<code>ADD</code> / <code>SET x = x + :d</code>). Conflicting multi-item
+        transactions are cancelled immediately with <code>TransactionCanceledException</code> rather than queued{' '}
+        <em>(unverified details and limits)</em>. A single hot item still caps at one partition’s write ceiling (M01,
+        not re-matrixed). Note that “Default blocks lost update: yes” holds only when you pass a condition expression or
+        atomic update.
       </>
     ),
   },
@@ -231,11 +514,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Defaults differ from boxed SQL Server: READ_COMMITTED_SNAPSHOT is on, so RC reads versions instead of taking shared
-        locks <em>(unverified; boxed SQL Server defaults to locking RC per Hermitage)</em>. SNAPSHOT isolation prevents lost
-        updates via update-conflict errors but allows write skew; SERIALIZABLE uses key-range locks and deadlocks under
-        contention <em>(Hermitage verified for SQL Server)</em>. Matrix: strongest blocks write skew = yes for
-        SERIALIZABLE, no for SNAPSHOT.
+        Defaults differ from on-prem SQL Server: <code>READ_COMMITTED_SNAPSHOT</code> (RCSI) is enabled by default, so
+        Read Committed reads MVCC row versions stored in <code>tempdb</code> instead of taking blocking shared locks{' '}
+        <em>(unverified; boxed SQL Server defaults to locking RC per Hermitage)</em>. <code>SNAPSHOT</code> isolation
+        blocks lost updates by throwing update-conflict error <code>3960</code> on same-row collisions, but still allows
+        write skew; <code>SERIALIZABLE</code> enforces true serializability with key-range locks, trading write skew for
+        lock waits and <code>1205</code> deadlocks under contention <em>(Hermitage verified for SQL Server)</em>. In the
+        matrix, “Strongest blocks write skew = yes” applies to <code>SERIALIZABLE</code> (not <code>SNAPSHOT</code>).
       </>
     ),
   },
@@ -256,10 +541,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Postgres semantics; server parameters (<code>idle_in_transaction_session_timeout</code>,{' '}
-        <code>max_pred_locks_per_transaction</code>, autovacuum knobs) are editable <em>(unverified exact list)</em>. Same
-        SSI tuning advice: declare read-only txns <code>READ ONLY</code>, avoid sequential scans in serializable txns, raise
-        predicate-lock limits if promotion causes false aborts <em>(verified, PG docs)</em>.
+        Standard PostgreSQL isolation semantics; server parameters such as{' '}
+        <code>idle_in_transaction_session_timeout</code> (auto-killing forgotten open transactions),{' '}
+        <code>max_pred_locks_per_transaction</code> (SSI predicate-lock memory budget), and autovacuum thresholds are
+        configurable <em>(unverified exact list)</em>. Follow the same SSI tuning playbook: mark read-only transactions{' '}
+        <code>READ ONLY</code>, ensure indexes cover <code>WHERE</code> predicates so sequential scans don’t escalate to
+        table-wide SIREAD locks, and raise predicate-lock limits if lock promotion drives false-positive aborts{' '}
+        <em>(verified, PG docs)</em>.
       </>
     ),
   },
@@ -280,10 +568,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Concurrency control is optimistic per item via <code>_etag</code> and <code>If-Match</code>; without it, a
-        read-modify-write from two clients loses an update exactly like RC. Multi-item atomicity only within one logical
-        partition (transactional batch, stored procedures) <em>(unverified limits)</em>, so cross-partition invariants need
-        materialization in one item or a different store. “Default blocks lost update: yes” only with ETag.
+        Concurrency control is optimistic per item using the server-maintained <code>_etag</code> version token sent in
+        an <code>If-Match</code> header; if another writer modified the item, Cosmos returns <code>HTTP 412</code> so
+        the client re-reads and retries. Without <code>If-Match</code>, two concurrent read-modify-writes silently lose
+        updates just like Read Committed. Multi-item atomic batches and stored procedures are scoped strictly to a
+        single logical partition <em>(unverified limits)</em>, so invariants spanning partitions must be materialized into
+        one item or moved to a transactional relational/distributed SQL store. “Default blocks lost update: yes”
+        requires sending the ETag.
       </>
     ),
   },
@@ -304,10 +595,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Read-write transactions are serializable with external consistency; reads in a read-write transaction take locks,
-        and contention shows up as <code>ABORTED</code> that client libraries retry by re-running the whole transaction
-        function, so side effects inside it run again <em>(unverified mechanism names)</em>. Read-only and stale reads are
-        lock-free snapshots. Newer releases add a REPEATABLE READ option for lower abort rates <em>(unverified)</em>.
+        Read-write transactions default to serializable with external consistency. Reads inside a read-write transaction
+        take pessimistic locks using <strong>wound-wait</strong> deadlock prevention (an older transaction aborts, or
+        “wounds”, a younger conflicting transaction instead of waiting for a cycle). Contention surfaces as{' '}
+        <code>ABORTED</code>, and Spanner client libraries automatically re-execute the entire transaction callback from
+        the start — meaning any non-idempotent side effect placed inside the callback will fire multiple times{' '}
+        <em>(unverified mechanism names)</em>. Always use read-only or bounded-staleness reads for analytics so they run
+        as lock-free MVCC snapshots. Newer releases add a <code>REPEATABLE READ</code> option to reduce abort rates{' '}
+        <em>(unverified)</em>.
       </>
     ),
   },
@@ -328,8 +623,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Postgres-compatible isolation; columnar engine and analytics features tempt teams to run long analytical queries on
-        the primary, which is the long-snapshot preset <em>(unverified framing)</em>.
+        PostgreSQL-compatible isolation semantics. Because AlloyDB bundles an inline columnar engine for HTAP analytics,
+        teams are often tempted to run long analytical reports directly on the primary — which reproduces the
+        pinned-MVCC-horizon preset and holds back vacuum across OLTP tables <em>(unverified framing)</em>. Route long
+        reads to read pool instances instead.
       </>
     ),
   },
@@ -350,9 +647,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Server client libraries use pessimistic locking; mobile/web SDKs use optimistic retries; transactions have time and
-        document limits <em>(all unverified)</em>. All reads must happen before writes inside a transaction. “Default blocks
-        lost update: yes” inside a transaction.
+        Server SDKs acquire pessimistic locks on read documents to guarantee serializability, while mobile/web SDKs run
+        optimistically and retry on conflict because flaky clients cannot safely hold server locks; transactions enforce
+        hard wall-clock and document-count caps <em>(all unverified)</em>. Every read inside a Firestore transaction
+        must execute before any write, and client callbacks must stay idempotent because SDKs automatically replay the
+        whole function on contention. “Default blocks lost update: yes” applies inside a transaction.
       </>
     ),
   },
@@ -373,11 +672,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        SERIALIZABLE is the default; READ COMMITTED became available in 23.2 behind{' '}
-        <code>sql.txn.read_committed_isolation.enabled</code> and runs as RC by default from 24.1 <em>(verified)</em>. Under
-        RC it does not use Postgres’s EvalPlanQual recheck; it rolls the statement back to a savepoint and retries it with a
-        fresh snapshot when a newer committed version is found, avoiding the “missed rows” anomaly Postgres RC can show{' '}
-        <em>(verified, Erickson 2024)</em>. Serializable workloads need client retry loops on <code>40001</code>.
+        <code>SERIALIZABLE</code> is the default; <code>READ COMMITTED</code> launched in 23.2 behind{' '}
+        <code>sql.txn.read_committed_isolation.enabled</code> and runs as RC by default when requested from 24.1{' '}
+        <em>(verified)</em>. Under RC, CockroachDB intentionally avoids Postgres’s <code>EvalPlanQual</code> tuple
+        recheck (which only re-evaluates the single locked row and can miss newly-matching rows): instead, when a
+        statement hits a newer committed version, CockroachDB rolls that statement back to an internal savepoint and
+        re-runs it on a fresh snapshot <em>(verified, Erickson 2024)</em>. Serializable workloads still require a
+        whole-transaction client retry loop on <code>SQLSTATE 40001</code>.
       </>
     ),
   },
@@ -398,10 +699,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        First production SSI implementation (9.1); read-only <code>SERIALIZABLE READ ONLY DEFERRABLE</code> transactions
-        wait for a safe snapshot and then never abort <em>(verified, PG docs; Ports &amp; Grittner)</em>. Jepsen 2020 found
-        G2-item at SERIALIZABLE due to an SSI bug fixed in the August 2020 minor releases <em>(verified)</em>. XID
-        wraparound protection makes the server refuse writes near the 2^31 limit <em>(verified, Sentry)</em>.
+        First production SSI engine (since 9.1): <code>SERIALIZABLE READ ONLY DEFERRABLE</code> transactions wait briefly
+        for a guaranteed-safe snapshot and then finish with zero risk of <code>40001</code> aborts{' '}
+        <em>(verified, PG docs; Ports &amp; Grittner)</em>. Jepsen 2020 caught <code>G2-item</code> (write skew) under{' '}
+        <code>SERIALIZABLE</code> caused by an SSI conflict-tracking bug present since 9.5 and patched in the August
+        2020 minor releases <em>(verified)</em>. If a pinned horizon or slow autovacuum lets XID age approach the{' '}
+        <code>2^31</code> wraparound limit, Postgres refuses all new writes until vacuum freezes old tuples{' '}
+        <em>(verified, Sentry)</em>.
       </>
     ),
   },
@@ -422,10 +726,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        RR default (lost update not prevented, <em>verified, Hermitage</em>); SERIALIZABLE turns plain SELECTs into{' '}
-        <code>FOR SHARE</code> when autocommit is off <em>(verified)</em>. Deadlock detection is immediate by default;{' '}
-        <code>innodb_lock_wait_timeout</code> (50 s) applies otherwise <em>(unverified default)</em>. A long consistent read
-        grows the undo history list and slows every read that walks it.
+        Defaults to <code>REPEATABLE READ</code> (where plain reads use a snapshot, updates use current state, and lost
+        updates are <em>not</em> prevented — <em>verified, Hermitage</em>). Raising to <code>SERIALIZABLE</code>{' '}
+        silently converts every plain <code>SELECT</code> into a locking <code>SELECT … FOR SHARE</code> when autocommit
+        is off <em>(verified)</em>, turning read-write overlap into 2PL blocking and S→X deadlocks. Deadlock detection
+        runs immediately by default; otherwise waits time out at <code>innodb_lock_wait_timeout</code> (50 s){' '}
+        <em>(unverified default)</em>. A long consistent read pins InnoDB’s purge thread, growing the undo history list
+        and slowing every concurrent reader that traverses old undo records.
       </>
     ),
   },
@@ -446,9 +753,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Default RC; SERIALIZABLE is snapshot isolation that prevents lost updates but not write skew{' '}
-        <em>(verified, Hermitage)</em>. Long queries risk <code>ORA-01555</code> when undo is overwritten instead of
-        blocking cleanup <em>(unverified framing)</em>: Oracle trades the bloat problem for failed long reads.
+        Defaults to Read Committed; Oracle’s <code>SERIALIZABLE</code> level is actually Snapshot Isolation — it blocks
+        lost updates via first-updater-wins (<code>ORA-08177</code>) but still allows multi-row write skew{' '}
+        <em>(verified, Hermitage)</em>. Rather than letting a long-running query pin undo cleanup forever and bloat OLTP
+        tables like Postgres, Oracle overwrites old undo segments once undo retention fills and aborts the long reader
+        with <code>ORA-01555: snapshot too old</code> <em>(unverified framing)</em> — trading table bloat for failed long
+        reports.
       </>
     ),
   },
@@ -468,27 +778,27 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Never hold a transaction across an LLM call',
-    text: 'Agents and copilots that BEGIN; read state; call model (2–20 s); write; COMMIT multiply T by 100–1000×: lock waits saturate under FOR UPDATE, aborts approach 1 under SSI, and every open transaction pins the MVCC horizon. Read, release, call the model, then write with a version check or atomic update (preset: set T = 5,000 ms).',
+    text: 'Agent workflows that run BEGIN → read state → call an LLM (2–20 s) → write → COMMIT stretch the read-to-write window T by 100–1000×. Under FOR UPDATE, lock queues saturate immediately; under SSI, abort rates approach 100%; and every stalled transaction pins the MVCC vacuum horizon. Always read and close the transaction first, call the model outside any DB transaction, then commit the result with an optimistic version check or atomic UPDATE (try setting T = 5,000 ms in the simulator).',
   },
   {
     concept: 'Token budgets, GPU quotas and credits are hot counters',
-    text: 'Per-tenant spend tracked with read-modify-write loses updates exactly like the counter workload, and concurrent agents are the “many parallel requests” ACIDRain exploited. Use UPDATE … SET remaining = remaining - :n WHERE remaining >= :n, or reserve-then-settle.',
+    text: 'Tracking per-tenant token spend with an ORM read-modify-write loses updates exactly like the counter workload — and parallel agent tool calls create the exact “burst of concurrent requests” pattern ACIDRain exploited on e-commerce sites. Use a single atomic statement (UPDATE … SET remaining = remaining - :n WHERE remaining >= :n) or a reserve-then-settle pattern.',
   },
   {
     concept: 'Multi-agent tools mutating shared state',
-    text: 'Two agents both “check the ticket is unassigned, then assign” is write skew / phantom territory; give tool calls a conditional write (version or unique constraint), not a check-then-act.',
+    text: 'Two parallel agents running “check if support ticket is unassigned, then assign it to myself” is a classic write-skew / phantom race. Enforce exclusivity in the database via a conditional UPDATE (WHERE assignee IS NULL), optimistic version column, or unique constraint rather than a check-then-act tool call.',
   },
   {
     concept: 'Feature stores and eval-result tables',
-    text: 'Online feature upserts from parallel pipelines need atomic or versioned writes; an eval dashboard reading several tables across a long-running job needs one snapshot (read skew otherwise), taken on a replica so it does not bloat the primary.',
+    text: 'Parallel feature-ingestion pipelines upserting into the same entity row need atomic or versioned writes so slower workers don’t overwrite fresher features. Meanwhile, an evaluation dashboard querying multiple tables across a long run needs a single snapshot (to avoid read skew across metrics), executed on a read replica so it doesn’t pin vacuum on the primary.',
   },
   {
     concept: 'Re-embedding a corpus inside one snapshot',
-    text: 'A 12 h REPEATABLE READ scan to re-embed every document is the “forgotten idle-in-transaction” preset; page through by primary key with short transactions, or export a snapshot / use CDC.',
+    text: 'Opening a single 12-hour REPEATABLE READ transaction to scan and re-embed millions of documents reproduces the “forgotten idle-in-transaction” preset, piling up dead tuples on active OLTP tables. Instead, paginate by primary key in short transactions, export a snapshot for parallel short readers, or stream changes via CDC.',
   },
   {
     concept: 'Vector metadata consistency',
-    text: 'pgvector rows and their metadata in one Postgres transaction get ordinary isolation; a separate vector DB plus SQL metadata is a cross-store consistency problem (M17), not an isolation level.',
+    text: 'Updating pgvector embeddings and their relational metadata inside one Postgres transaction inherits standard single-database isolation guarantees. Keeping embeddings in a separate vector database alongside SQL metadata is a cross-store dual-write problem (covered in M17), not an isolation-level toggle.',
   },
 ];
 
@@ -591,22 +901,27 @@ export const flaws: DesignFlaw[] = [
     category: 'Lost update',
     comment: (
       <>
-        Postgres defaults to Read Committed. A transaction makes the read and the save <em>atomic</em>, not{' '}
-        <em>isolated</em>: two approvals for the same team both load <code>remaining = 1,000</code>, subtract 600 and 700 in
-        app code, both pass the <code>≥ 0</code> check, and the second save writes 300 over the first’s 400. One expense is
-        now unaccounted for and the team is 300 over budget, which is exactly the overspend this RFC exists to catch. At
-        month end, when managers batch-approve, approvals for one team arrive within the same 50 ms: with 20 approvals/s on
-        a team, <code>p = 1 − e^(−20·0.05)</code> ≈ 63% of approvals collide. ORMs make this the default bug; nothing
-        errors.
+        Postgres defaults to Read Committed. Wrapping an ORM load-and-save in a transaction makes the commit{' '}
+        <em>atomic</em> (all-or-nothing on crash), not <em>isolated</em> from a parallel request: two approvals for the
+        same team both load <code>remaining = 1,000</code>, subtract <code>600</code> and <code>700</code> in app code,
+        both pass the <code>≥ 0</code> check, and the second save writes <code>300</code> over the first’s{' '}
+        <code>400</code>. One expense disappears from the running balance and the team overspends by <code>300</code> —
+        the exact bug this RFC is supposed to eliminate. At month end, when managers batch-approve, approvals for one
+        team easily land within the same 50 ms: at 20 approvals/s on a team,{' '}
+        <code>p = 1 − e^(−20·0.05) ≈ 63%</code> collide, and nothing logs an error.
       </>
     ),
     fix: (
       <>
-        Do the check and the decrement in one statement:{' '}
-        <code>UPDATE budgets SET remaining = remaining - :amt WHERE team_id = :t AND remaining &gt;= :amt RETURNING remaining</code>{' '}
-        and reject on 0 rows. If the logic must stay in app code, <code>SELECT … FOR UPDATE</code> the budget row (short
-        transaction, no network calls inside) or add a <code>version</code> column and{' '}
-        <code>UPDATE … WHERE version = :v</code>. Add a reconciliation query (sum of expenses vs budget) as a detector.
+        Move the check and decrement into one atomic SQL statement:{' '}
+        <code>
+          UPDATE budgets SET remaining = remaining - :amt WHERE team_id = :t AND remaining &gt;= :amt RETURNING remaining
+        </code>{' '}
+        and reject the expense if 0 rows are returned. If complex app logic must sit between read and write, lock the
+        row with <code>SELECT … FOR UPDATE</code> (keeping the transaction short with zero external RPCs inside) or add
+        an optimistic <code>version</code> column and <code>UPDATE … WHERE version = :v</code> with a retry loop. Pair
+        this with a scheduled reconciliation check comparing <code>SUM(expenses)</code> against{' '}
+        <code>budget.remaining</code>.
       </>
     ),
   },
@@ -617,21 +932,25 @@ export const flaws: DesignFlaw[] = [
     category: 'Write skew',
     comment: (
       <>
-        Snapshot isolation prevents lost updates on the <em>same</em> row; here two approvers each deactivate{' '}
-        <em>their own</em> row. Both transactions count 2 active approvers in their snapshots, both set themselves inactive,
-        both commit: the team has zero approvers and expenses can no longer be approved (or, worse, a fallback auto-approves).
-        This is write skew, which Postgres REPEATABLE READ allows by design (Hermitage marks G2-item not prevented). “Snapshot
-        isolation rules out races” is the misconception.
+        Snapshot isolation (Postgres <code>REPEATABLE READ</code>) prevents lost updates only when two transactions
+        update the <em>exact same row</em> (first-updater-wins). Here, two approvers concurrently deactivate{' '}
+        <em>two different rows</em> (their own): both transactions count <code>2</code> active approvers in their frozen
+        snapshots, both flip their own row to <code>inactive</code>, and both commit cleanly. The team ends up with zero
+        active approvers, locking out future approvals (or triggering an unsafe auto-approve fallback). This is classic
+        multi-row <strong>write skew</strong>, which Postgres <code>REPEATABLE READ</code> allows by design (Kleppmann’s
+        Hermitage tests mark <code>G2-item</code> — anti-dependency cycles across two rows — as not prevented).
       </>
     ),
     fix: (
       <>
-        Either run this transaction at SERIALIZABLE with a whole-transaction retry (SSI aborts one of the pair), or lock the
-        read set: <code>SELECT … FROM approvers WHERE team_id = :t AND active FOR UPDATE</code>, or materialize the
-        invariant: keep <code>active_approvers</code> on the <code>teams</code> row and{' '}
-        <code>UPDATE teams SET active_approvers = active_approvers - 1 WHERE id = :t AND active_approvers &gt; 1</code> in
-        the same transaction. A version column on the approver row does not help: the conflict is on the rows read, not the
-        row written.
+        Pick one of three sound fixes: (1) run this endpoint at <code>SERIALIZABLE</code> with a whole-transaction retry
+        loop on <code>40001</code> so SSI detects the read-write cycle and aborts one caller; (2) lock the entire read
+        set with <code>SELECT … FROM approvers WHERE team_id = :t AND active FOR UPDATE</code> so the second caller
+        blocks and re-checks; or (3) <strong>materialize the conflict</strong> onto the parent <code>teams</code> row by
+        maintaining an <code>active_approvers</code> count and running{' '}
+        <code>UPDATE teams SET active_approvers = active_approvers - 1 WHERE id = :t AND active_approvers &gt; 1</code>{' '}
+        in the same transaction. A version column on each approver row won’t help because each txn modifies a different
+        row.
       </>
     ),
   },
@@ -642,21 +961,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Retry scope',
     comment: (
       <>
-        A <code>40001</code> under SERIALIZABLE means Postgres could not order this transaction with others{' '}
-        <em>given everything it read</em>. Re-executing only the failing <code>UPDATE</code> keeps the earlier{' '}
-        <code>SELECT</code>s, so the job applies a budget change computed from a snapshot that is now known to be
-        inconsistent, and the retry may simply succeed and commit the anomaly SERIALIZABLE was meant to prevent. Postgres
-        docs say to abort and retry the whole transaction from the beginning. Retrying a statement after a failed statement
-        in the same transaction is also impossible in Postgres without a savepoint (the transaction is aborted), so this
-        code path likely never worked and the “three attempts” are three errors.
+        A <code>SQLSTATE 40001</code> serialization error under <code>SERIALIZABLE</code> means Postgres could not place
+        this transaction in any valid serial order <em>given everything it already read</em>. Re-executing only the
+        failing <code>UPDATE</code> keeps the stale values loaded by earlier <code>SELECT</code>s, so the job writes a
+        decision computed from an invalidated snapshot — quietly committing the exact anomaly <code>SERIALIZABLE</code>{' '}
+        exists to stop. Worse, in Postgres an unhandled error puts the current transaction into an aborted state where
+        every subsequent statement fails immediately unless rolled back to a savepoint, so “re-execute the statement
+        three times” just logs three errors in a row.
       </>
     ),
     fix: (
       <>
-        Wrap the whole transaction in a retry function: <code>ROLLBACK</code>, re-run from <code>BEGIN</code> including all
-        reads, with jittered backoff and a cap; keep side effects (emails, webhooks) outside or after commit; make the job’s
-        unit of work idempotent so a whole-transaction replay is safe. Emit <code>serialization_failures_total</code> per
-        transaction type so a rising abort rate is visible before it becomes failures.
+        Wrap the entire unit of work in a whole-transaction retry helper: catch <code>40001</code>, issue{' '}
+        <code>ROLLBACK</code>, wait with jittered exponential backoff, and restart from <code>BEGIN</code> so every{' '}
+        <code>SELECT</code> runs against a fresh snapshot. Keep external side effects (emails, webhooks, HTTP calls)
+        outside the transaction or trigger them only after commit, and emit a <code>serialization_failures_total</code>{' '}
+        metric per endpoint so rising contention is visible before retries exhaust.
       </>
     ),
   },
@@ -667,20 +987,23 @@ export const flaws: DesignFlaw[] = [
     category: 'MVCC horizon',
     comment: (
       <>
-        A six-hour REPEATABLE READ transaction on the primary holds the oldest snapshot for six hours. Vacuum cannot remove
-        any version newer than it, and month-end is when <code>budgets</code> rows are updated most: at 400 updates/s that
-        is ≈ 8.6M dead versions, spread over a few thousand hot budget rows, so each approval’s budget read walks long
-        version chains and indexes bloat. It also blocks freezing; with other long-lived sessions this is how the Sentry
-        2015 wraparound outage starts. And if the export connection dies at hour five, there is no resume.
+        Holding a <code>REPEATABLE READ</code> transaction open on the primary for six hours pins Postgres’s global
+        snapshot horizon (<code>backend_xmin</code>) for the entire export. Autovacuum cannot remove any row version
+        created after the export started — right at month end, when <code>budgets</code> is updated most heavily. At 400
+        updates/s that traps ≈ <code>8.6M</code> dead tuples across a few thousand hot budget rows, forcing OLTP reads
+        to walk bloated version chains and bloating indexes. It also prevents <code>VACUUM FREEZE</code> from advancing
+        transaction-ID age — combined with other long sessions, that is the exact path to Sentry’s 2015 XID-wraparound
+        write outage. And if the connection drops at hour five, the export has to restart from scratch.
       </>
     ),
     fix: (
       <>
-        Run the export from a replica (with <code>hot_standby_feedback = off</code>, accepting cancellations, or a dedicated
-        replica with <code>max_standby_streaming_delay</code> large), or take a logical snapshot once and page through by
-        primary key in short transactions (<code>pg_export_snapshot</code> for parallel workers), or feed the warehouse from
-        CDC. On the primary set <code>idle_in_transaction_session_timeout</code> and a statement timeout for the export
-        role, and alert on oldest <code>backend_xmin</code> age and <code>age(datfrozenxid)</code>.
+        Move the export off the primary: run it on a read replica with <code>hot_standby_feedback = off</code> (so the
+        replica never pins vacuum on the primary, accepting occasional query cancellations or tuning a dedicated
+        reporting replica with a generous <code>max_standby_streaming_delay</code>), stream changes continuously to the
+        warehouse via CDC, or use <code>pg_export_snapshot</code> with parallel workers paging by primary key in shorter
+        batches. On the primary, enforce <code>idle_in_transaction_session_timeout</code> and a role-level statement
+        timeout, and alert on oldest <code>backend_xmin</code> age and <code>age(datfrozenxid)</code>.
       </>
     ),
   },
@@ -740,28 +1063,34 @@ export const estimate: EstimationExercise = {
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Overlap: <code>m = 400 × 0.040 / 200 = 0.08</code>; <code>p = 1 − e^(−0.08) = 0.0769 ≈ 7.7%</code>. Small but not
-        rare: an optimistic scheme (version check or SERIALIZABLE) retries ≈ 8% of approvals, amplification{' '}
-        <code>1/(1 − p) ≈ 1.08</code>. Fine.
+        Overlap: mean concurrent arrivals on the same row during <code>T</code> is{' '}
+        <code>m = 400 × 0.040 / 200 = 0.08</code>; overlap probability{' '}
+        <code>p = 1 − e^(−0.08) = 0.0769 ≈ 7.7%</code>. Small enough that optimistic guards (version check or
+        SERIALIZABLE) only retry ≈ 8% of approvals (amplification <code>1/(1 − p) ≈ 1.08×</code>) — totally fine.
       </li>
       <li>
-        Lost updates: <code>400 × 0.0769 ≈ 30.8/s</code>; <code>× 86,400 ≈ 2.66M/day</code>. Real peaks are shorter; the
-        point is that the number is not zero and nothing logs it.
+        Lost updates: <code>400 × 0.0769 ≈ 30.8/s</code>; multiplied by <code>86,400 s/day ≈ 2.66M/day</code>. Real
+        month-end peaks last hours, not 24 h, but the takeaway is clear: even a “modest” 7.7% overlap silently drops
+        tens of updates every second with zero error logs.
       </li>
       <li>
-        Single row: <code>1,000 ms ÷ 40 ms = 25 commits/s</code>. Offered 400/s → <code>ρ = 16</code>: the lock queue never
-        drains; under SSI the abort rate → 1 and ≈ 25 commits/s survive. An atomic <code>UPDATE … SET remaining = remaining − :amt</code>{' '}
-        holds the lock ≈ 1 ms → ≈ 1,000/s ceiling. The fix is the data model (per-team rows, or atomic update), not the
-        isolation level.
+        Single row: locking one row for <code>40 ms</code> caps serial execution at{' '}
+        <code>1,000 ms ÷ 40 ms = 25 commits/s</code>. Offering <code>400/s</code> gives utilization{' '}
+        <code>ρ = 16</code>: lock queues never drain, and under SSI aborts approach 100% while still only ~25
+        commits/s win. Switching to an atomic <code>UPDATE … SET remaining = remaining − :amt</code> shrinks the row
+        lock to ≈ <code>1 ms</code> (≈ <code>1,000/s</code> ceiling). The fix is data-model design (per-team rows or
+        atomic statements), not toggling isolation levels.
       </li>
       <li>
-        Dead versions: <code>400 × 21,600 = 8.64M</code>; per hot row <code>8.64M ÷ 200 = 43,200</code> versions to skip on
-        reads of the hottest rows (HOT pruning can’t remove them while the snapshot is open).
+        Dead versions: <code>400 writes/s × 21,600 s = 8.64M</code> dead tuples pinned behind the export’s snapshot;
+        spread across <code>200</code> hot rows that is <code>43,200</code> dead versions per row to skip on reads
+        (Postgres Heap-Only Tuple / HOT page-level pruning cannot reclaim them while the snapshot stays open).
       </li>
       <li>
-        Wraparound: <code>(2,147,483,648 − 200,000,000) ÷ 400 ≈ 4.87M s ≈ 56 days</code>. A 6 h export alone is harmless
-        for wraparound; a forgotten <code>idle in transaction</code> session or abandoned replication slot left for weeks is
-        not, and at 5,000 writes/s the same budget is ≈ 4.5 days.
+        Wraparound: <code>(2,147,483,648 − 200,000,000) ÷ 400 ≈ 4.87M s ≈ 56 days</code>. A single 6 h export won’t
+        trigger wraparound by itself, but a forgotten <code>idle in transaction</code> session or abandoned logical
+        replication slot left for weeks will — and at <code>5,000 writes/s</code> that same 1.95B XID budget runs out in
+        just ≈ <code>4.5 days</code>.
       </li>
     </ol>
   ),
@@ -779,30 +1108,34 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Diagnosis',
-        midLevel: '“A bug in the balance calculation.”',
-        signal: 'Read Committed + ORM read-modify-write = lost update; promotions raise concurrency per wallet (λ/K) so overlap probability rises.',
+        midLevel: '“A bug in the balance calculation or rounding logic.”',
+        signal:
+          'Postgres default Read Committed + ORM load → mutate in app → save is a classic lost-update race; promotions spike concurrency per wallet (λ/K), pushing overlap probability p = 1 − e^(−λT/K) up while committing zero errors.',
         redFlag: '“Add a cache lock in Redis.”',
       },
       {
         criterion: 'Fix options with costs',
         signal:
-          'Atomic UPDATE … SET balance = balance + :d WHERE … AND balance + :d >= 0 (best for a single row); FOR UPDATE when logic must stay in app code; version column + retry; SERIALIZABLE + whole-txn retry when the invariant spans rows.',
+          'Single-statement atomic UPDATE … SET balance = balance + :d WHERE id = :id AND balance + :d >= 0 (lowest latency, ~1 ms row lock); SELECT … FOR UPDATE if complex app logic must sit between read and write (adds lock-wait queueing over T); optimistic version column + retry (lock-free, degrades on hot wallets); SERIALIZABLE + whole-txn retry only when invariants span multiple rows.',
       },
       {
         criterion: 'Ledger design',
-        signal: 'Balance derived from an append-only ledger, or balance row updated atomically in the same transaction as the ledger insert, plus a reconciliation job.',
+        signal:
+          'Treat an append-only ledger as source of truth — update the balance row atomically inside the same database transaction as the ledger entry insert (or derive balances from the ledger), and run a scheduled reconciliation check.',
       },
       {
         criterion: 'Proof',
-        signal: 'A concurrency test (N parallel requests on one wallet) that fails before and passes after; reconciliation metric drops to zero.',
+        signal:
+          'Write a deterministic concurrency test firing N parallel debits against one wallet that reproduces drift before the fix and holds exact balance after; track reconciliation discrepancy count dropping to zero in production.',
       },
       {
         criterion: 'Engine awareness',
-        signal: 'MySQL’s default RR would not save you either (Hermitage); Postgres RR would abort, not lose.',
+        signal:
+          'Notes that switching to MySQL’s default REPEATABLE READ would NOT prevent this lost update either (Hermitage: InnoDB UPDATE reads latest state without aborting), whereas Postgres REPEATABLE READ (= SI) would abort the loser with 40001 instead of silently losing the update.',
       },
     ],
     modelAnswer:
-      'Lost update at RC; replace wallet.balance -= x; save with a single conditional UPDATE … RETURNING; insert the ledger row in the same transaction; keep transactions short; add a nightly SUM(ledger) = balance check and a 50-way concurrent test in CI.',
+      'This is a silent lost update under Postgres’s default Read Committed: two promo requests load the same balance via the ORM, compute new values in memory, and the second save overwrites the first with no error. Replace wallet.balance -= x; wallet.save() with a single conditional atomic UPDATE wallets SET balance = balance - :amt WHERE id = :id AND balance >= :amt RETURNING balance, insert the append-only ledger row in the same short transaction, add a 50-way parallel debit test in CI to prove zero drift, and run a daily SUM(ledger) = balance reconciliation alarm.',
   },
   {
     id: 'mastery-09-isolation-levels-serializable-everywhere',
@@ -815,30 +1148,34 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'What it buys',
-        signal: 'Eliminates lost update, write skew and phantoms for every txn without per-case reasoning; SSI readers don’t block writers.',
+        signal:
+          'Globally eliminates lost updates, write skew, and phantoms without needing per-endpoint concurrency reasoning; under Postgres SSI, readers still never block writers.',
       },
       {
         criterion: 'What it costs',
-        midLevel: '“It’s slower” without a mechanism.',
+        midLevel: '“It’s slower” without explaining the mechanism.',
         signal:
-          'Every write txn can fail with 40001 and needs a whole-txn retry wrapper (ORM support, idempotent side effects); abort rate ≈ 1 − e^(−λT/K) per hot key, collapse on hot rows; false positives from coarse predicate locks (seq scans, lock promotion); extra memory for SIREAD locks.',
-        redFlag: '“It doesn’t matter, Postgres handles it.”',
+          'Every write path can now fail with SQLSTATE 40001 and requires a whole-transaction retry wrapper (incompatible with naive ORM calls and external side effects inside transactions); hot org rows hit abort rates p = 1 − e^(−λT/K) → 1, collapsing throughput to ~1 winner per window T while retries amplify DB CPU; missing indexes or lock promotion cause table-wide SIREAD false-positive aborts and extra predicate-lock memory.',
+        redFlag: '“It doesn’t matter, Postgres handles serializable retries transparently.”',
       },
       {
         criterion: 'Targeted alternative',
-        signal: 'Inventory invariants; use atomic updates/constraints for single-row ones; SERIALIZABLE only on the multi-row-invariant code paths, with retries; READ ONLY DEFERRABLE for reports.',
+        signal:
+          'Audit invariants and use the cheapest safe guard per path: atomic UPDATEs and DB constraints for single-row counters/uniqueness; targeted SERIALIZABLE + retry wrapper only on multi-row invariant endpoints; READ ONLY DEFERRABLE for serializable reports.',
       },
       {
         criterion: 'Rollout',
-        signal: 'Retry wrapper first, metrics on serialization failures per endpoint, canary one service, fix hot rows found (split counters), watch p99 and abort rate before widening.',
+        signal:
+          'Ship a standardized whole-txn retry library with jittered backoff first, instrument serialization_failures_total per endpoint, canary on the single service that had write skew, redesign hot org rows (atomic increments or sharded counters), and verify abort rate + p99 before broadening scope.',
       },
       {
         criterion: 'Long txns',
-        signal: '30 s reports at SERIALIZABLE widen conflict windows; move them to replicas or deferrable read-only.',
+        signal:
+          '30 s admin reports running at SERIALIZABLE widen SSI conflict tracking windows and trigger false aborts; offload them to a read replica or mark them SERIALIZABLE READ ONLY DEFERRABLE.',
       },
     ],
     modelAnswer:
-      'Against a blanket default, for a staged path: per-transaction SERIALIZABLE where invariants span rows, retry library with jittered whole-txn replay and idempotent side effects, abort-rate SLO per endpoint, redesign the hot org rows (atomic counters / split rows), reports on a replica.',
+      'Push back against flipping the global default overnight and propose a staged, targeted rollout. Global SERIALIZABLE forces every ORM write path in the product to handle SQLSTATE 40001 with whole-transaction retries and zero in-txn side effects; on hot org rows, aborts approach 100% and throughput collapses to ~1,000/T commits/s while retries burn DB CPU, and 30 s admin reports widen SSI conflict windows. Instead: keep Read Committed as default, protect single-row counters with atomic UPDATEs, enable SERIALIZABLE + a jittered whole-txn retry wrapper specifically on multi-row invariant endpoints (starting with the write-skew service), move 30 s reports to a replica (or READ ONLY DEFERRABLE), and monitor serialization_failures_total per endpoint.',
   },
   {
     id: 'mastery-09-isolation-levels-pinned-horizon',
@@ -851,32 +1188,34 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Mechanism',
-        midLevel: '“Need a bigger instance.”',
+        midLevel: '“We ran out of IOPS and need a bigger database instance.”',
         signal:
-          'An old snapshot (idle-in-transaction session, abandoned replication slot, prepared transaction, or replica with hot_standby_feedback) pinned the xmin horizon; vacuum removed nothing; version chains and bloat slowed hot-row reads; freezing couldn’t advance.',
-        redFlag: '“Disable autovacuum to reduce load.”',
+          'An old MVCC snapshot (a forgotten idle-in-transaction session, abandoned logical replication slot, orphan prepared transaction, or replica with hot_standby_feedback = on) pinned the xmin horizon. Autovacuum could not reclaim dead tuples (causing table bloat and 15× slower reads walking version chains) nor freeze old XIDs, marching toward the 2^31 wraparound safety stop.',
+        redFlag: '“Disable autovacuum to reduce I/O load.”',
       },
       {
         criterion: 'Investigation',
-        signal: 'pg_stat_activity oldest backend_xmin and state = idle in transaction, pg_replication_slots, pg_prepared_xacts, age(datfrozenxid) per database, autovacuum logs.',
+        signal:
+          'Check pg_stat_activity for oldest backend_xmin and state = idle in transaction, inspect pg_replication_slots (xmin / catalog_xmin) and pg_prepared_xacts, check age(datfrozenxid) per database and age(relfrozenxid) per table, and inspect autovacuum logs.',
       },
       {
         criterion: 'Recovery',
         signal:
-          'Kill/drop the holder, run targeted vacuum (freeze) on the oldest tables, prioritise by age(relfrozenxid); know the single-user / failsafe path; accept that this can take hours (Sentry truncated a non-critical table).',
+          'Terminate the pinning session or drop the abandoned slot/prepared txn first so the horizon can advance; run targeted VACUUM FREEZE prioritizing tables with the highest age(relfrozenxid); know that once writes are refused you may need single-user mode (or Postgres autovacuum failsafe) and accept hours of recovery time (in Sentry’s 2015 outage, truncating a non-critical hot table was the fastest escape).',
       },
       {
         criterion: 'Guardrails',
         signal:
-          'idle_in_transaction_session_timeout, statement timeouts per role, alerts on xmin age and XID age well before 200M+, autovacuum tuned for the write rate, slot monitoring, long reads on replicas without feedback.',
+          'Set idle_in_transaction_session_timeout and per-role statement timeouts, alert on oldest backend_xmin age and age(datfrozenxid) well before 200M+, monitor inactive replication slots (and set max_slot_wal_keep_size), tune autovacuum cost limits to match write rate, and run long reports on replicas with hot_standby_feedback = off.',
       },
       {
         criterion: 'Numbers',
-        signal: 'At 5k/s XID age grows ≈ 432M/day; ≈ 2.1B budget ≈ 5 days once the horizon is pinned.',
+        signal:
+          'At 5,000 write txns/s, Postgres consumes ≈ 432M XIDs/day (5,000 × 86,400), exhausting the ~2.14B wraparound budget in ~5 days once freezing is pinned.',
       },
     ],
     modelAnswer:
-      'As above, with the Sentry 2015 incident as the precedent; root cause usually an application holding a transaction across a slow external call or a dropped consumer of a logical slot.',
+      'At 5k write txns/s, Postgres burns ~432M XIDs/day — exhausting the ~2.14B wraparound budget in ~5 days once a pinned snapshot stops VACUUM FREEZE (the exact pattern behind Sentry’s 2015 outage). Investigate by querying pg_stat_activity (oldest backend_xmin, idle in transaction), pg_replication_slots, pg_prepared_xacts, and age(relfrozenxid). Recover by terminating the blocking session/slot, then running targeted VACUUM FREEZE on the oldest tables (using single-user mode if writes are already refused, or truncating disposable high-churn tables if uptime is critical). Prevent recurrence with idle_in_transaction_session_timeout, replica reporting without hot_standby_feedback, tuned autovacuum capacity, and early alerts on xmin/XID age.',
   },
 ];
 
@@ -892,29 +1231,34 @@ export const mcq: MultipleChoiceExercise = {
       id: 'pg-rc-lost',
       text: 'On PostgreSQL (Read Committed), one decrement can be lost.',
       correct: true,
-      explanation: 'RC re-reads only within a statement; the app computed :value_read from a stale read.',
+      explanation:
+        'True: under Read Committed, each statement gets a fresh snapshot, but the app already computed :value_read - 10 from the earlier stale SELECT, so the second UPDATE silently overwrites the first.',
     },
     {
       id: 'mysql-rr',
       text: 'On MySQL InnoDB (Repeatable Read), the second transaction is aborted, so no update is lost.',
-      explanation: 'Wrong: InnoDB’s UPDATE uses the latest committed row and does not abort; Hermitage marks lost update as not prevented at InnoDB RR.',
+      explanation:
+        'False: InnoDB’s plain SELECT uses a snapshot, but its UPDATE reads the latest committed row and overwrites it without aborting (Hermitage confirms lost updates are not prevented at InnoDB RR).',
     },
     {
       id: 'pg-rr-abort',
       text: 'On PostgreSQL at REPEATABLE READ, the second updater fails with a serialization error and must retry the whole transaction.',
       correct: true,
-      explanation: 'Snapshot isolation with first-updater-wins; SQLSTATE 40001.',
+      explanation:
+        'True: Postgres REPEATABLE READ is true Snapshot Isolation with first-updater-wins — the second concurrent updater aborts with SQLSTATE 40001 and must rollback and retry from BEGIN.',
     },
     {
       id: 'oracle-ser',
       text: 'On Oracle at SERIALIZABLE, write skew (two txns writing different rows after reading the same set) is prevented.',
-      explanation: 'Wrong: Oracle SERIALIZABLE is snapshot isolation; it prevents lost updates but allows write skew.',
+      explanation:
+        'False: Oracle’s “SERIALIZABLE” is actually Snapshot Isolation (Hermitage). It prevents single-row lost updates (ORA-08177) but still allows multi-row write skew.',
     },
     {
       id: 'atomic-all',
       text: 'Rewriting the statement as UPDATE … SET balance = balance - 10 prevents the lost update at Read Committed on all three engines.',
       correct: true,
-      explanation: 'The read and write happen in one statement under the row lock.',
+      explanation:
+        'True: computing balance - 10 inside a single UPDATE performs the read and write atomically under the database’s exclusive row lock, eliminating the stale app-code window.',
     },
   ],
 };

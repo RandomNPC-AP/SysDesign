@@ -764,21 +764,21 @@ export function toResult(m: Model, view: View): SimulationResult {
     const upLabel = `${fmtMin(g.Tup)} (${num(g.Tup / Math.max(g.Traw, 1e-9))}× raw) · ${fmtPct(g.fail3, 0)} abandon after 3 tries`;
     const r = g.Tup / Math.max(g.Traw, 1e-9);
     metrics = [
-      { label: 'Upload time', value: upLabel, tone: r <= 1.2 && g.fail3 < 0.01 ? 'ok' : r <= 2 && g.fail3 < 0.1 ? 'warn' : 'bad', hint: 'single PUT: (e^(φT) − 1)/φ; resumable: parts × (e^(φ·tp) − 1)/φ' },
+      { label: 'Upload time', value: upLabel, tone: r <= 1.2 && g.fail3 < 0.01 ? 'ok' : r <= 2 && g.fail3 < 0.1 ? 'warn' : 'bad', hint: 'Expected wall-clock upload time under mobile drops (rate φ): single PUT restarts from byte 0 on every drop as (e^(φT) − 1)/φ, while resumable parts retry only the active chunk as parts × (e^(φ·tp) − 1)/φ.' },
       {
         label: 'Fleet utilisation',
         value: g.rho >= 1 ? `saturated: +${num(g.backlogGrowth)} min of work per min` : `${fmtPct(g.rho, 0)} of ${fmtRate(g.Weff)} workers`,
         tone: loTone(g.rho, 0.7, 1),
-        hint: 'demand = uploads/min × worker-min per upload; ρ = demand ÷ workers',
+        hint: 'Fleet load ρ = (uploads/min × worker-min per upload including rework and overhead) ÷ active workers. Above 100%, backlog grows continuously.',
       },
       {
         label: 'Work wasted',
         value: `${fmtPct(g.waste, 0)} (rework ${fmtPct(g.reworkPct, 0)} · overhead ${fmtPct(g.overheadPct, 0)})`,
         tone: loTone(g.waste, 0.05, 0.2),
-        hint: 'expected task time = (e^(θL) − 1)/θ + protected tail; overhead = 2 s per task',
+        hint: 'Share of busy worker-minutes not doing useful encoding: spot reclaim rework from (e^(θL) − 1)/θ over unprotected task length L, plus 2 s per-task startup/scheduling overhead.',
       },
-      { label: `First playable (${LADDER[FAST_IDX].name})`, value: fmtMin(g.ttpFast), tone: loTone(g.ttpFast, 2, 30), hint: 'upload + high-priority wait + fast-rung task + packaging (approximation; exact M/M/c differs at small W)' },
-      { label: 'All rungs ready', value: fmtMin(g.ttpAll), tone: loTone(g.ttpAll, 30, 360), hint: p.topRungs === 'hot' ? 'non-lazy rungs; top rungs are encoded when the video turns hot' : 'upload + low-priority wait + slowest rung + packaging' },
+      { label: `First playable (${LADDER[FAST_IDX].name})`, value: fmtMin(g.ttpFast), tone: loTone(g.ttpFast, 2, 30), hint: 'Time until the fast-start 360p rendition is watchable: upload duration + high-priority queue wait (Sakasegawa/Cobham approx) + 360p encode + 0.2 min packaging.' },
+      { label: 'All rungs ready', value: fmtMin(g.ttpAll), tone: loTone(g.ttpAll, 30, 360), hint: p.topRungs === 'hot' ? 'Time until all eager baseline rungs (<1080p) finish; ≥1080p rungs wait lazily until views cross the popularity threshold.' : 'Time until the full ladder finishes: upload duration + low-priority queue wait + slowest rung encode + 0.2 min packaging.' },
       {
         label: 'Output exposure',
         value:
@@ -786,26 +786,26 @@ export function toResult(m: Model, view: View): SimulationResult {
             ? '0 (write-once)'
             : `${fmtRate(g.exposedDay)}/day videos (${fmtPct(g.pVideo, 1)}) with retried tasks writing in place`,
         tone: p.outputs === 'writeOnce' || g.exposedDay === 0 ? 'ok' : 'bad',
-        hint: 'videos where a torn or mixed output is possible (exposed, not corrupted)',
+        hint: 'Videos per day with at least one retried task while writing in-place to fixed seg_n keys — exposing players or CDN caches to mixed attempts or torn playlists. Zero with write-once keys + atomic manifest swap.',
       },
-      { label: 'Storage added', value: `${num(g.TBday, 0)} TB/day · +${fmtMoney(g.storage$)}/month per day`, tone: 'neutral', hint: 'average load = 50% of the slider rate' },
-      { label: 'Compute / month', value: fmtMoney(g.compute$), tone: 'neutral', hint: `$${K.WORKER_MIN_SPOT}/worker-min spot (×3 on-demand), indicative` },
+      { label: 'Storage added', value: `${num(g.TBday, 0)} TB/day · +${fmtMoney(g.storage$)}/month per day`, tone: 'neutral', hint: 'Daily storage added across all encoded rungs (assuming average upload traffic is 50% of the peak slider), plus the recurring monthly object-store bill added each day.' },
+      { label: 'Compute / month', value: fmtMoney(g.compute$), tone: 'neutral', hint: `Monthly transcode compute bill at average load (50% of peak slider), priced at indicative $${K.WORKER_MIN_SPOT}/worker-min on spot (×3 on-demand).` },
     ];
   } else {
     metrics = [
-      { label: 'Rebuffer ratio', value: fmtPct(d.rebuffer, 1), tone: loTone(d.rebuffer, 0.005, 0.02), hint: 'rebuffer = stall / (play + stall), mean over 9 bandwidth quantiles' },
-      { label: 'Avg bitrate', value: `${num(d.avgMbps)} Mbps`, tone: 'neutral', hint: 'mean rung bitrate over quantiles, including the dip' },
-      { label: 'Startup p90 (approx)', value: `${num(d.startupP90)} s`, tone: loTone(d.startupP90, 2, 5), hint: 'TTFB mix + first segment (4 s) at the start rung over throughput; 8th of 9 quantiles' },
-      { label: 'Served from ISP caches', value: `${fmtPct(d.ispShare, 0)} · ${gbps(d.ispGbps)}`, tone: 'neutral', hint: p.isp === 'prefill' ? 'upper bound: perfect popularity forecast' : 'pull-through: LRU via the M11 Che solver' },
+      { label: 'Rebuffer ratio', value: fmtPct(d.rebuffer, 1), tone: loTone(d.rebuffer, 0.005, 0.02), hint: 'Average share of viewing time spent stalled (stall ÷ (play + stall)) across 9 lognormal viewer-bandwidth quantiles, including the configured network dip. Above ~2% drives viewer abandonment.' },
+      { label: 'Avg bitrate', value: `${num(d.avgMbps)} Mbps`, tone: 'neutral', hint: 'Average video bitrate delivered across all 9 viewer-bandwidth quantiles, weighted across steady playback and the network dip window.' },
+      { label: 'Startup p90 (approx)', value: `${num(d.startupP90)} s`, tone: loTone(d.startupP90, 2, 5), hint: 'Approximate 90th-percentile time-to-first-frame (8th of 9 bandwidth quantiles): blended ISP/CDN/origin TTFB plus downloading the first 4 s segment at the ABR policy start rung.' },
+      { label: 'Served from ISP caches', value: `${fmtPct(d.ispShare, 0)} · ${gbps(d.ispGbps)}`, tone: 'neutral', hint: p.isp === 'prefill' ? 'Share of bytes served from ISP-embedded appliances pre-loaded off-peak (upper bound assuming a perfect popularity forecast).' : 'Share of bytes served from ISP-embedded appliances filled on demand via LRU (reusing the M11 Che hit-ratio solver).' },
       {
         label: 'Origin egress',
         value: `${gbps(d.originGbps)} (CDN hit ${fmtPct(d.Hcdn, 0)}, shield ${fmtPct(d.Hs, 0)})`,
         tone: loTone(d.originGbps / Math.max(d.totalGbps, 1e-9), 0.01, 0.05),
-        hint: 'origin = CDN bytes × (1 − CDN hit) × (1 − shield hit)',
+        hint: 'Traffic reaching object storage after ISP caches, CDN edge PoPs, and Origin Shield: CDN bytes × (1 − CDN hit) × (1 − shield hit), using M11 tiered cache math.',
       },
-      { label: 'Cost per 1,000 min', value: `$${num(d.per1k, 3)}`, tone: 'neutral', hint: '(CDN egress + appliances + storage) ÷ thousand minutes watched' },
-      { label: 'Managed equivalent', value: `Cloudflare Stream ${fmtMoney(d.cfStream$)} · Mux ${fmtMoney(d.mux$)} / month (list)`, tone: 'neutral', hint: 'list prices, verified Dec 2026: $1 per 1,000 min delivered + $5 per 1,000 min stored; Mux $0.001/min after 100k free + $0.003/min stored' },
-      { label: 'Delivery / month', value: `${fmtMoney(d.cdn$ + d.isp$)} + storage ${fmtMoney(d.storage$)}`, tone: 'neutral', hint: `${d.appliances} appliance(s) at $${K.OCA_MONTH}/month each (indicative)` },
+      { label: 'Cost per 1,000 min', value: `$${num(d.per1k, 3)}`, tone: 'neutral', hint: 'Self-built unit cost per 1,000 viewer-minutes: (monthly CDN egress + ISP appliances + catalog storage) ÷ thousands of minutes watched. Compare against ~$1.00 managed list price.' },
+      { label: 'Managed equivalent', value: `Cloudflare Stream ${fmtMoney(d.cfStream$)} · Mux ${fmtMoney(d.mux$)} / month (list)`, tone: 'neutral', hint: 'Estimated monthly bill on managed platforms (list prices, verified Dec 2026): Cloudflare Stream ($1/1,000 min delivered + $5/1,000 min stored) vs. Mux ($0.001/min delivered after 100k free + $0.003/min stored).' },
+      { label: 'Delivery / month', value: `${fmtMoney(d.cdn$ + d.isp$)} + storage ${fmtMoney(d.storage$)}`, tone: 'neutral', hint: `Combined monthly CDN egress + ${d.appliances} ISP cache appliance(s) at indicative $${K.OCA_MONTH}/month per ${K.OCA_GBPS} Gbps, alongside monthly catalog storage cost.` },
     ];
   }
   if (m.storeDown) {

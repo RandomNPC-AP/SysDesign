@@ -561,25 +561,25 @@ export function toResult(m: Model): SimulationResult {
     label: 'Fan-out writes',
     value: pull ? '0/s (no fan-out)' : m.Wcap === 0 ? `${fmtRate(m.W)}/s · workers stalled` : `${fmtRate(m.W)}/s · ${pctUtil(m.rhoF)} of workers`,
     tone: pull ? 'ok' : m.Wcap === 0 && m.W > 0 ? 'bad' : tone(m.rhoF, 0.7 - 1e-9, 0.999999),
-    hint: 'posts/s × mean followers × (1 − celebrity share) × cached fraction',
+    hint: 'Total timeline-cache inserts/s across the worker fleet: posts/s × mean followers × (1 − celebrity edge share) × cached user fraction. Pull mode skips fan-out (0/s).',
   });
   metrics.push({
     label: 'Fan-out lag p99',
     value: pull ? '0 s (no fan-out)' : fmtS(m.normalLag),
     tone: lagTone,
-    hint: 'Freshness SLO = consumer lag. 5 s was Twitter’s target',
+    hint: '99th-percentile wait from when a normal user publishes until the post reaches followers’ cached timelines (your freshness SLO; Twitter targeted ≤ 5 s). Spikes on worker saturation or head-of-line blocking.',
   });
   metrics.push({
     label: 'Largest-account post',
     value: m.megaLabel,
     tone: !m.megaPushed ? 'ok' : tone(m.megaDelivered, 5, 300),
-    hint: 'Time until every cached follower timeline has the post',
+    hint: 'How long one post from the largest account (F_max) takes to reach every cached follower timeline. In Hybrid/Pull mode this is 0 s because celebrity posts are merged at read time.',
   });
   metrics.push({
     label: 'Timeline cache',
     value: pull ? 'unused (pull)' : `${fmtTB(m.memTB)} · ${fmtUsd(m.memCostMo)}/mo`,
     tone: pull ? 'ok' : tone(m.memTB, 49.999, 199.999),
-    hint: 'timelines × K × entry bytes × 3 replicas',
+    hint: 'Total timeline-cache RAM across 3 replicas: cached timelines × K entries × entry size (64 B for IDs only vs. 1,064 B hydrated), priced at an indicative $10/GB-month.',
   });
   const fanIn = (() => {
     if (push && !m.failed.timelines) return '1 timeline';
@@ -591,25 +591,25 @@ export function toResult(m: Model): SimulationResult {
     label: 'Read fan-in',
     value: fanIn,
     tone: m.coverage < 1 ? 'bad' : tone(fanTotal, 20, 100),
-    hint: 'Sources merged per read; coverage when the merge cap truncates',
+    hint: 'Separate timelines fetched and merged per home-feed read (1 cached timeline + pulled celebrity accounts). When followed sources exceed the merge cap, coverage drops and posts are silently omitted.',
   });
   metrics.push({
     label: 'Post store',
     value: `${pctUtil(m.rhoS)}${m.saturated ? ' (saturated)' : ''}`,
     tone: m.rhoS < 0.7 ? 'ok' : m.rhoS < K.RHO_CAP ? 'warn' : 'bad',
-    hint: 'Item reads/s ÷ capacity: celebrity pulls + hydration + rebuilds',
+    hint: 'Post-store utilisation (item reads/s ÷ capacity S) combining celebrity author-timeline pulls, hydrating the 20 visible post bodies per page, and cold-cache timeline rebuilds.',
   });
   metrics.push({
     label: 'Read p99',
     value: m.unavailable ? 'unavailable' : m.saturated ? '>1 s (saturated)' : m.readP99 >= K.READ_CEIL_MS ? '>5 s' : `${Math.round(m.readP99)} ms`,
     tone: m.unavailable || m.saturated ? 'bad' : tone(m.readP99, 99.999, 299.999),
-    hint: 'Conservative: sum of stage p99s (gather in parallel, rank, hydrate)',
+    hint: 'Conservative 99th-percentile feed read latency: service overhead + slowest parallel timeline fetch (grows with ln k) + candidate ranking + batch-hydrating the 20 returned posts.',
   });
   metrics.push({
     label: 'Deleted-post exposure',
     value: m.exposure === 0 ? '0 s (checked at hydration)' : fmtS(m.exposure),
     tone: m.exposure === 0 ? 'ok' : m.exposure <= 5 ? 'warn' : 'bad',
-    hint: 'Hydrated entries keep deleted text until a delete is fanned out',
+    hint: 'How long a deleted post stays visible in feeds. Thin ID caches drop deleted posts immediately at hydration (0 s); hydrated caches serve stale text until a delete fan-out completes.',
   });
 
   return { nodes, edges, metrics, events: m.events };

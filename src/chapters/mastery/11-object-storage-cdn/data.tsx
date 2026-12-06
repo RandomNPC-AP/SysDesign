@@ -16,75 +16,165 @@ export const layers = [
     layer: 'Object store (origin)',
     question: 'What is durable, what is the request ceiling, what does a stored byte cost?',
     answer:
-      'Metadata service (key → version → fragment locations) separate from the data plane. Redundancy is k+m erasure coding placed so no failure domain holds more than m fragments of a stripe; 3× replication only for small or very hot objects. Request rate scales per partitioned prefix, so key names are capacity planning.',
+      'Keep the metadata plane (mapping key → version → fragment locations) separate from the data plane that streams raw bytes. Store warm blobs with k+m erasure coding placed so no single failure domain (like an AZ) holds more than m fragments of a stripe; reserve 3× replication for tiny or very hot objects. Because request ceilings scale per partitioned prefix (not per bucket), key naming is part of capacity planning.',
   },
   {
     layer: 'Tiered cache (CDN)',
     question: 'How many requests reach origin, and what happens on purge?',
     answer:
-      'Edge PoPs miss independently; a shield merges those misses so each object is fetched once per TTL, not once per PoP. Cache keys are normalised (no signatures, no tracking params). Assets are versioned by content hash and never purged; mutable documents are purged by tag, softly (mark stale, revalidate).',
+      'Edge PoPs cache independently and therefore miss independently. Placing an Origin Shield in front of origin merges those per-PoP misses so each object is fetched once per TTL rather than once per PoP. Normalize cache keys (strip auth signatures and tracking params). Version static assets by content hash so deploys never purge; invalidate mutable pages by cache tag using soft purge (serve stale while revalidating).',
   },
   {
     layer: 'Routing (edge selection)',
     question: 'Which PoP does a user reach, and how fast do they move when it fails?',
     answer:
-      'Anycast: BGP picks the PoP, failover is a route withdrawal (seconds), but ~20% of clients land on a suboptimal front-end (Bing CDN, verified Dec 2026). GeoDNS: per-resolver choice with health checks, but failover waits for resolver caches (TTL) and resolvers that over-hold. Many CDNs use anycast for DNS and either for HTTP.',
+      'Anycast advertises one IP from every PoP so BGP picks the route: failover is a route withdrawal in seconds, but ~20% of clients land on a suboptimal front-end because BGP counts network hops rather than latency (Bing CDN, verified Dec 2026). GeoDNS maps users via their recursive resolver using health checks, but failover waits for cached DNS TTLs plus resolvers that hold answers past expiry. Many CDNs pair anycast DNS with either anycast or GeoDNS HTTP.',
   },
 ];
 
 export const hitRatioMath: string[] = [
-  'Per cache, LRU under Zipf(α) has a characteristic time τ with Σ_i (1 − e^(−λ_i τ)) = cache size (Che approximation); object i hits with probability 1 − e^(−λ_i τ). A TTL caps it at λ_i T / (1 + λ_i T). When capacity binds, the hit ratio does not depend on the request rate: more PoPs do not lower the per-PoP hit ratio, but every PoP still pays its own compulsory misses.',
-  'Edge misses add up across PoPs; the shield de-duplicates them. Without a shield, origin rate = Σ over PoPs of their misses. With one, origin sees only the shield’s misses over the merged miss stream: a long-tail object requested once an hour in each of 30 PoPs is one origin fetch instead of thirty.',
-  'Offload is a product, not a sum: origin share = (1 − H_edge) × (1 − H_shield). 73% at the edge and 76% at the shield is ≈ 94% offload.',
+  'Single-cache hit ratio (Che approximation): Under Zipf popularity skew (α), an LRU cache has a "characteristic time" τ—roughly how long an unrequested object survives before eviction—found by solving Σ_i (1 − e^(−λ_i τ)) = cache size. Object i hits with probability 1 − e^(−λ_i τ), capped by its TTL at λ_i T / (1 + λ_i T). When cache size is the bottleneck, per-PoP hit ratio stays flat regardless of traffic rate, but every PoP still pays its own first-time (compulsory) misses.',
+  'Why an Origin Shield multiplies offload: Without a shield, every Edge PoP misses on its own, so origin receives the sum of all PoP misses. With a shield, all PoP misses merge into one shared cache: a long-tail file requested once an hour in 30 different PoPs triggers 1 origin fetch instead of 30.',
+  'Offload multiplies, it does not add: Origin traffic share = (1 − H_edge) × (1 − H_shield). For example, 73% hit ratio at the edge (27% miss) followed by 76% hit ratio at the shield (24% of misses pass through) leaves 0.27 × 0.24 = 6.5% hitting origin—≈ 93.5% total offload.',
 ];
 
 export const lenses = [
   {
     lens: 'FAANG',
-    text: 'Anycast plus a tiered cache (edge → shield → origin) turns millions of edge misses into one origin fetch per object. The dangerous events are a global purge and an edge PoP going dark; both are decided by what the tier above the edge absorbs and how fast routing moves users.',
+    text: 'Anycast plus a tiered cache (edge → shield → origin) turns millions of independent edge misses into a single origin fetch per object. The two make-or-break events are a global purge storm and an edge PoP going dark; survival depends on what the shield absorbs and how fast routing shifts traffic away.',
   },
   {
     lens: 'Data / Infra',
-    text: 'The object store is the lake’s foundation. Request limits are per partitioned prefix (S3: at least 3,500 writes / 11,000 reads per second, scaled gradually, 503 Slow Down meanwhile; verified Dec 2026), and the redundancy scheme (3× vs Reed–Solomon k+m) sets cost, repair traffic and whether an AZ loss is survivable.',
+    text: 'The object store is the foundation of the data lake. Throughput scales per partitioned key prefix (S3 provides at least 3,500 writes/s and 11,000 reads/s per partitioned prefix, scaling gradually with 503 Slow Down while splitting; verified Dec 2026), and the redundancy scheme (3× replication vs. Reed–Solomon k+m) dictates raw disk cost, repair traffic, and whether losing a full AZ keeps data readable.',
   },
   {
     lens: 'SaaS',
-    text: 'S3 + CloudFront with signed URLs. Egress is usually the biggest line on the bill, and the two classic self-inflicted outages are a cache key that includes the signature and a /* purge on every deploy.',
+    text: 'S3 + CloudFront with signed URLs is the default stack. Internet egress is often the largest line on the bill, and the two classic self-inflicted outages are leaving URL signatures inside the CDN cache key (0% hit ratio) and running a /* wildcard purge on every deploy.',
+  },
+];
+
+// ===========================================================================
+// §1b How the mechanics work (plain-English expandable cards)
+
+export type MechanicCategory = 'Object Store' | 'CDN Tiering & Purges' | 'Edge Routing';
+
+export interface MechanicItem {
+  id: string;
+  category: MechanicCategory;
+  title: string;
+  summary: string;
+  definition: string;
+  howItWorks: string;
+  catchAtScale: string;
+}
+
+export const mechanics: MechanicItem[] = [
+  {
+    id: 'metadata-vs-data-plane',
+    category: 'Object Store',
+    title: 'Object store metadata vs. data plane & S3 per-prefix limits',
+    summary: 'Key lookups and raw byte streams scale separately; hot unhashed prefixes trigger 503 Slow Down.',
+    definition:
+      'An object store splits work into two layers: the metadata plane (a distributed index mapping bucket + key + version to chunk locations) and the data plane (storage nodes streaming the actual bytes). Request-rate ceilings apply per partitioned key prefix, not to the bucket as a whole.',
+    howItWorks:
+      'When you GET uploads/2026-12-06/item_42.jpg, the front end checks the metadata index to find which disks hold the chunks, then streams bytes from the data plane. Amazon S3 gives each partitioned prefix at least 3,500 writes/s or 11,000 reads/s. Prepending a 2-character hex hash (e.g., a4/2026-12-06/item_42.jpg) spreads requests across 256 prefixes—unlocking 2.8M+ GET/s without waiting on partition splits.',
+    catchAtScale:
+      'Landing a sudden traffic burst on one brand-new date prefix (like today’s UTC folder) hits the single-partition ceiling and returns 503 Slow Down while S3 gradually splits the key range behind the scenes. Storing millions of tiny 50 KB objects also turns throughput into a metadata/IOPS tax rather than a bandwidth workload.',
+  },
+  {
+    id: 'erasure-coding-vs-replication',
+    category: 'Object Store',
+    title: 'Erasure coding RS(k,m) vs. 3× replication',
+    summary: 'Cut raw storage from 3× to ~1.4–1.5×, but placement must obey fragments/AZ ≤ m and repairs read k× data.',
+    definition:
+      'Instead of storing 3 full copies (3× overhead), Reed–Solomon erasure coding RS(k,m) splits an object into k equal data chunks and computes m math-derived parity chunks. Any k of the total k + m fragments can reconstruct the full object, reducing raw disk footprint to (k + m) / k.',
+    howItWorks:
+      'For 10 PB of user media, 3× replication consumes 30 PB of raw disk. Switching to RS(6,3) cuts raw storage to 15 PB (1.5×) and places 3 fragments in each of 3 AZs (3/3/3). If AZ a fails completely, you lose 3 fragments (≤ m = 3) and the remaining 6 fragments across AZ b and AZ c still reconstruct every object.',
+    catchAtScale:
+      'Two traps catch teams off guard: (1) Striping RS(10,4) (14 fragments, 1.4×) across 3 AZs forces a 5/5/4 split—losing a 5-fragment AZ loses 5 > m = 4 fragments, making two-thirds of objects unreadable; (2) Rebuilding one dead 20 TB drive requires reading k × 20 TB = 200 TB across surviving hosts, and degraded reads must fetch k chunks cross-AZ and run parity math.',
+  },
+  {
+    id: 'tiered-caching-origin-shield',
+    category: 'CDN Tiering & Purges',
+    title: 'Tiered caching & Origin Shield offload',
+    summary: 'One central cache near origin collapses independent edge misses; offload multiplies as (1 − H_edge)(1 − H_shield).',
+    definition:
+      'An Origin Shield is a dedicated mid-tier CDN cache placed in the region closest to your origin. Rather than letting 30–100 global Edge PoPs each fetch the same missed file from origin, every edge routes its misses through the shield first.',
+    howItWorks:
+      'Suppose a catalog gets 100,000 req/s across 30 Edge PoPs with a 73% edge hit ratio (27,000 misses/s). Without a shield, all 27,000 req/s hit origin—and a long-tail file requested once per hour in every PoP causes 30 origin fetches. With a shield achieving 76% hit ratio on those merged misses, origin receives (1 − 0.73) × (1 − 0.76) = 6.5% of traffic (6,500 req/s), turning 30 fetches into 1.',
+    catchAtScale:
+      'Without a shield, adding more Edge PoPs lowers user latency but increases origin load because each new PoP maintains its own cold cache. A shield adds one extra network hop on a cache miss and a small per-request fee, so placing the shield far from origin hurts miss TTFB.',
+  },
+  {
+    id: 'purge-blast-radius-immutable-urls',
+    category: 'CDN Tiering & Purges',
+    title: 'Purge blast radius & content-hashed immutable URLs',
+    summary: 'Never purge static deploys with /*; version filenames by content hash and use tag-based soft purges for mutable pages.',
+    definition:
+      'Purging forces edge caches to drop or revalidate stored objects before their TTL expires. Purge blast radius is the sudden refill storm that hits your origin when thousands of cached objects become cold across every PoP simultaneously.',
+    howItWorks:
+      'For static JS/CSS/images, embed a build hash in the filename (/assets/app.a9f3.js) and serve Cache-Control: public, max-age=31536000, immutable. Deploys upload app.b4e1.js and update HTML—zero purges, and old pages keep working cleanly. For mutable documents (like a product price page), attach a Cache-Tag (e.g., sku-42) and run a soft purge: edges keep serving the stale copy to users while sending one cheap conditional GET (If-None-Match → 304) upstream.',
+    catchAtScale:
+      'Submitting a hard /* wildcard purge on deploy wipes every image and download across every PoP at once. Even though CloudFront bills /* as a single cheap path, without a shield and request collapsing every hot object sends 1 + λ·L concurrent fetches (M03’s herd formula) into origin—melting app servers or tripping S3 503 Slow Down for minutes.',
+  },
+  {
+    id: 'cache-key-normalization',
+    category: 'CDN Tiering & Purges',
+    title: 'Cache-key normalization (signed URLs vs. signed cookies)',
+    summary: 'Authorize per user at the edge, but strip signatures and tracking params from the cache key so bytes are shared.',
+    definition:
+      'A cache key is the normalized identifier a CDN hashes to look up cached responses (usually host + path + selected query params/headers). If user-specific tokens leak into that key, every user gets a private miss instead of sharing one cached object.',
+    howItWorks:
+      'A private paid download like /files/ebook.pdf?Expires=1733500&Signature=x9f2 looks unique for every buyer. You have two clean fixes: (1) Validate the signature at the edge, then strip Expires and Signature before computing the cache key (/files/ebook.pdf); or (2) Issue signed cookies authorizing the /files/* prefix so the URL stays identical across buyers while sending Cache-Control: private to browsers.',
+    catchAtScale:
+      'Leaving utm_source, session IDs, or Vary: Cookie in the cache key collapses hit ratio toward 0%. Worse than paying full origin egress, those single-use entries churn through edge RAM and evict your hot public catalog.',
+  },
+  {
+    id: 'geodns-vs-anycast-gray-failure',
+    category: 'Edge Routing',
+    title: 'GeoDNS failover vs. Anycast BGP & gray-failure PoPs',
+    summary: 'GeoDNS waits on resolver TTLs; Anycast shifts in seconds via BGP—but both fail silently on gray-failure PoPs without data-path checks.',
+    definition:
+      'GeoDNS returns different regional PoP IPs depending on where a user’s DNS resolver sits. Anycast advertises the exact same IP prefix from every PoP globally so internet BGP routers steer each packet to a topologically nearby PoP.',
+    howItWorks:
+      'If Edge EU goes completely offline, Anycast stops announcing EU’s BGP route and internet routers reconverge EU users onto NA in ~20 seconds (resetting in-flight TCP connections). Under GeoDNS, health checks take ~30 s to notice, then recursive DNS resolvers keep handing out the dead EU IP until their cached TTL expires—a 3,600 s TTL strands users for 30 minutes on average, and ~2% of resolvers ignore TTLs even longer.',
+    catchAtScale:
+      'Anycast optimizes BGP AS-path length rather than real-world latency, sending ~20% of clients to a suboptimal PoP. Even trickier is a gray failure: Edge EU stays up and announced in BGP/DNS (so traffic keeps arriving), but loses its link to the shield/origin. Cache hits succeed while every miss returns 5xx unless health checks verify upstream reachability and stale-if-error rescues expired cached copies.',
   },
 ];
 
 export const naive = [
   {
     claim: '“The CDN caches it.”',
-    why: 'Only if the cache key matches. Signed URLs (?Expires=…&Signature=…), per-user tokens, utm_* parameters or Vary: Cookie make every request a unique key: hit ratio ≈ 0 and the CDN is an expensive proxy.',
+    why: 'A CDN only serves a cache hit when two requests hash to the exact same cache key. Leaving per-request signed URL params (?Expires=…&Signature=…), user tokens, marketing utm_* params, or Vary: Cookie in the key makes every request unique—dropping hit ratio to ~0% and turning your CDN into an expensive pass-through proxy.',
   },
   {
     claim: '“Purge everything on deploy.”',
-    why: 'A /* purge empties every edge and the shield at once. The origin sees the steady miss rate plus one fetch per (cache, object) pair within seconds, and without request collapsing each hot object brings 1 + λ·L concurrent fetches (M03’s herd formula at CDN scale). CloudFront even makes it cheap: a wildcard counts as one invalidation path, 1,000 paths/month free (verified Dec 2026).',
+    why: 'A hard /* purge wipes every edge PoP and the shield simultaneously, including unchanged product images and downloads. Within seconds, origin absorbs steady misses plus a refill fetch for every cached (PoP, object) pair; without request collapsing, each hot key triggers 1 + λ·L concurrent fetches (M03’s herd formula at CDN scale). CloudFront even makes this trap look free: a wildcard counts as 1 invalidation path out of 1,000 free/month (verified Dec 2026).',
   },
   {
     claim: '“More PoPs = better hit ratio.”',
-    why: 'More PoPs lower RTT, but each one misses on its own; without a shield, origin load from the long tail grows with PoP count (and with TTL-bound content the per-PoP request rate drops so the TTL bites harder).',
+    why: 'Adding PoPs puts caches physically closer to users (lower RTT), but each PoP manages its own separate cache and pays its own misses. Without an Origin Shield to merge those misses, long-tail origin load rises linearly with PoP count—and splitting traffic across more PoPs lowers per-PoP request rates so short TTLs expire objects before their next hit.',
   },
   {
     claim: '“DNS failover takes TTL seconds.”',
-    why: 'It takes health-check detection + resolver cache TTL, and some resolvers and clients hold answers longer. A 1-hour TTL on the CDN hostname means a dead PoP keeps receiving its region’s users for up to an hour (SRE book Ch 19: resolver indirection limits control).',
+    why: 'Actual GeoDNS failover takes health-check detection time plus the remaining resolver cache TTL—and a stubborn fraction of corporate/ISP resolvers and clients ignore TTLs and hold old IPs even longer. A 1-hour TTL on a CDN hostname means a dead regional edge keeps attracting users for up to an hour (SRE book Ch 19: resolver indirection limits your control).',
   },
   {
     claim: '“Anycast is always nearest.”',
-    why: 'BGP optimises AS-path, not latency: ~20% of Bing clients reached a suboptimal front-end (verified Dec 2026). A route change also moves in-flight TCP connections to a PoP with no state for them (reset). A PoP that is up in BGP but broken behind (gray failure) keeps attracting traffic until it withdraws.',
+    why: 'Anycast relies on BGP routing, which minimizes autonomous-system (AS) hops rather than millisecond latency: roughly 20% of Bing CDN clients landed on a suboptimal front-end (verified Dec 2026). BGP route shifts also tear down in-flight TCP connections when packets suddenly land on a different PoP with no socket state. Worse, a PoP suffering a gray failure (reachable from users, cut off from origin) keeps pulling traffic until it explicitly withdraws its BGP route.',
   },
   {
     claim: '“Erasure coding is just cheaper replication.”',
-    why: 'RS(10,4) costs 1.4× instead of 3×, but (a) rebuilding one lost fragment reads k fragments, so a 20 TB disk failure means ≈ 200 TB of repair reads, (b) a degraded read needs k fragments from other hosts, and (c) 14 fragments over 3 AZs puts 5 in two of them: losing one loses 5 > 4 fragments and the object is unreadable until the AZ returns.',
+    why: 'RS(10,4) shrinks raw storage from 3× down to 1.4×, but it introduces three operational costs: (a) rebuilding a single lost 20 TB drive requires reading k = 10 surviving chunks across the network (≈ 200 TB of repair reads instead of 20 TB), (b) degraded reads must pull k chunks from other hosts and run parity math, and (c) placing 14 fragments across 3 AZs creates a 5/5/4 split—losing a 5-fragment AZ breaks 5 > m = 4 and makes objects unreadable until the AZ returns.',
   },
   {
     claim: '“One bucket, one prefix.”',
-    why: 'uploads/2026-12-03/… sends the whole write load to one new prefix every day; S3 scales partitioned prefixes gradually and returns 503 Slow Down while it does (verified Dec 2026). Prefix design is one line here; skew math is M01.',
+    why: 'Writing every upload under a date path like uploads/2026-12-03/… funnels all traffic into one freshly created key prefix every midnight. S3 scales partitioned prefixes gradually rather than instantaneously and returns 503 Slow Down while splitting (verified Dec 2026). Spread writes with a leading hash; general hot-partition skew math lives in M01.',
   },
   {
     claim: '“Egress is cheap.”',
-    why: 'Origin → CDN transfer is free or discounted only when both are on the same cloud (unverified per provider); another cloud or an on-prem origin pays internet egress on every miss, so the shield is a cost control as much as a load control.',
+    why: 'Origin-to-CDN transfer is free or heavily discounted only when your object store and CDN live on the same cloud (unverified per provider). Serving an on-prem origin or crossing clouds incurs per-GB internet egress on every cache miss—making an Origin Shield a direct cost-control layer, not just a load reducer.',
   },
 ];
 
@@ -93,38 +183,38 @@ export const tradeoffs = [
     title: 'TTL + versioning vs purge',
     mid: '“Set a TTL and purge when content changes.”',
     signal:
-      'Immutable assets get content-hashed names and Cache-Control: max-age=31536000, immutable, so deploys never purge. Mutable documents get short TTLs or tag-based soft purge (serve stale while revalidating; origin sees cheap conditional GETs, users see no misses). A global hard purge is an incident-level action with a blast radius you can compute: fetches in the first 60 s, origin peak vs capacity.',
+      'Give immutable static assets content-hashed filenames (app.a9f3.js) and Cache-Control: max-age=31536000, immutable so deploys never touch the purge API. For mutable pages, combine short TTLs with tag-based soft purge: edges keep serving stale copies to users while sending lightweight conditional GETs (304) to origin. Treat a global hard /* purge like an emergency incident tool whose blast radius (60 s refill fetches and peak QPS vs. origin cap) you calculate beforehand.',
   },
   {
     title: 'Shield (and where) vs latency and cost',
     mid: '“The CDN reduces origin load.”',
     signal:
-      'A shield collapses the per-PoP long tail (origin share = edge miss × shield miss), costs an extra hop on misses and a per-request fee (CloudFront bills requests reaching Origin Shield as an incremental layer; same-Region requests bypass it; verified Dec 2026). Put it in the region with the lowest latency to origin; Cloudflare picks the upper tier by an hourly contest on 24 h median latency and falls back for anycast origins (verified Dec 2026).',
+      'An Origin Shield collapses independent per-PoP long-tail misses so origin share becomes (1 − H_edge) × (1 − H_shield), trading one extra network hop on misses and a small per-request fee (CloudFront bills Origin Shield requests incrementally while bypassing it for same-Region requests; verified Dec 2026). Place the shield in the region closest to origin; Cloudflare automates this with an hourly contest on 24 h median TCP handshake latency and falls back to generic topology for anycast origins (verified Dec 2026).',
   },
   {
     title: 'EC geometry vs failure domains vs repair',
     mid: '“S3 has eleven nines.”',
     signal:
-      'Choose k, m and placement together: fragments per AZ ≤ m to survive an AZ. Repair reads k× the lost bytes and needs reserved bandwidth. Hot data stays replicated (cheap degraded reads), warm data moves to wide EC (Facebook f4: effective replication factor 3.6 → 2.8 or 2.1 for 65+ PB; verified Dec 2026). Small objects are packed into larger extents before coding.',
+      'Design k, m, and failure-domain placement together: keep fragments per AZ ≤ m so a full AZ outage leaves at least k readable chunks. Budget cluster repair bandwidth because rebuilding one failed disk reads k× its capacity. Keep hot or small objects 3× replicated (fast reads, no parity decode) and tier warm data into wide erasure coding (Facebook f4 cut effective replication from 3.6× to 2.8× or 2.1× across 65+ PB; verified Dec 2026), packing tiny files into large extents before coding.',
   },
 ];
 
 export const alsoInBrief = [
   {
     term: 'Multipart upload',
-    text: 'Parallel parts; retry a part, not the object. Abort incomplete uploads with a lifecycle rule or they are billed forever (unverified billing detail).',
+    text: 'Splits large blobs into parallel chunks so a dropped network socket retries one 10 MB part instead of restarting a 5 GB upload. Always attach a bucket lifecycle rule to abort stale incomplete uploads or those orphan parts sit on your bill forever (unverified billing detail).',
   },
   {
     term: 'Signed URLs vs signed cookies',
-    text: 'Sign the path policy and keep the signature out of the cache key.',
+    text: 'Both authorize private downloads at the edge; prefer signed cookies (or strip signature/expiry query params from the cache key after edge verification) so every authorized buyer hits the same cached object.',
   },
   {
     term: 'Listing',
-    text: 'LIST is a metadata scan: paginate it; do not treat it as a database.',
+    text: 'LIST scans the metadata index sequentially rather than running a relational query—always paginate it and keep rich filtering/search metadata in an actual database.',
   },
   {
     term: 'Consistency',
-    text: 'S3 has been strongly read-after-write consistent for objects since Dec 2020 (unverified, from memory). The CDN in front is not: a cached old version lives until TTL or purge.',
+    text: 'Amazon S3 has provided strong read-after-write consistency for object puts/overwrites since Dec 2020 (unverified, from memory). However, the CDN sitting in front of S3 is still eventually consistent: cached older versions keep serving until TTL expiry or purge.',
   },
 ];
 
@@ -156,14 +246,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Regional edge caches are a mid-tier by default; Origin Shield adds one more layer in a chosen Region (choose the
-        Region with lowest latency to the origin; 14 Regions offer it, with a mapping table for the rest), consolidates
-        concurrent misses “with as few as one request going to your origin”, and routes to a secondary shield location on
-        errors <em>(all verified Dec 2026, CloudFront docs)</em>. Charges: dynamic requests always incremental; cacheable
-        requests charged only when they arrive from a regional edge cache in a different Region{' '}
-        <em>(verified)</em>. Invalidation: 1,000 free paths/month per account; <code>/images/*</code> or <code>/*</code>{' '}
-        counts as one path; tag invalidations count against the same allowance <em>(verified)</em>. Use versioned object
-        names instead of invalidating.
+        CloudFront automatically places Regional Edge Caches between edges and origin; turning on Origin Shield adds one
+        centralized layer in a single AWS Region (pick the Region with the lowest RTT to your origin; 14 Regions support it
+        with a mapping table for the rest). It collapses concurrent misses “with as few as one request going to your origin”
+        and fails over to a secondary shield on errors <em>(all verified Dec 2026, CloudFront docs)</em>. Billing quirk:
+        dynamic requests always pay the incremental shield fee, whereas cacheable requests are only charged when routed from a
+        regional edge cache in a different Region <em>(verified)</em>. Invalidation gives 1,000 free paths/month per account—and
+        because wildcards like <code>/images/*</code> or <code>/*</code> (and tag invalidations) each count as one path{' '}
+        <em>(verified)</em>, teams often abuse <code>/*</code> on deploy instead of using content-hashed filenames.
       </>
     ),
   },
@@ -182,9 +272,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Standard/Premium is the current CDN; classic Azure CDN SKUs are being retired <em>(unverified dates)</em>. Purge by
-        path and wildcard; propagation is not instant <em>(unverified)</em>. Query-string caching mode decides whether signed
-        query strings explode the key.
+        Standard/Premium is Azure’s current unified edge/CDN tier while classic Azure CDN SKUs retire{' '}
+        <em>(unverified dates)</em>. Purging works by path or wildcard, but global propagation takes minutes rather than
+        seconds <em>(unverified)</em>. Pay close attention to the rules engine’s query-string caching mode: leaving it on
+        “Include all query strings” causes signed URLs or marketing parameters to shatter your cache hit ratio.
       </>
     ),
   },
@@ -203,10 +294,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Invalidation limits: up to 500 requests per minute per project; each “takes effect in about 10 seconds”, but a few
-        caches may lag and “correct itself automatically”; cache-tag invalidation via the <code>Cache-Tag</code> response
-        header, up to 10 tags per request, 50 tags per object, 120 bytes per tag <em>(verified Dec 2026)</em>. Media CDN
-        targets large-object/video delivery (M12).
+        Invalidation allows up to 500 requests/min per project and typically “takes effect in about 10 seconds”, though a
+        handful of edge caches may temporarily lag behind the reported completion status before self-correcting. Tag-based
+        purging uses the <code>Cache-Tag</code> response header (up to 10 tags per purge request, 50 tags per object, 120 bytes
+        per tag) <em>(verified Dec 2026)</em>. Media CDN is the companion product tuned for large-object and video workloads
+        (covered in M12).
       </>
     ),
   },
@@ -225,10 +317,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Smart Topology probes origin latency from each data centre (TCP handshake time), runs an hourly “competition” on
-        24-hour median latency among large-enough data centres, keeps the runner-up as fallback, and falls back to generic
-        topology if the origin appears to be behind anycast <em>(verified, Cloudflare 2021 post)</em>. Regional Tiered Cache
-        adds a regional layer <em>(unverified detail)</em>.
+        Instead of making you manually pick a static shield region, Smart Topology measures TCP handshake latency from each
+        Cloudflare data center to your origin, runs an hourly competition on 24-hour median RTT across large PoPs to crown the
+        upper-tier cache, keeps the runner-up ready for failover, and falls back to generic topology if the origin itself uses
+        anycast (making per-PoP probes meaningless) <em>(verified, Cloudflare 2021 post)</em>. Regional Tiered Cache adds an
+        intermediate regional tier <em>(unverified detail)</em>.
       </>
     ),
   },
@@ -247,11 +340,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Powderhorn broadcasts purges between servers over UDP and recovers lost messages by gossip (Bimodal Multicast); a
-        firewall partition raised p95 purge latency by two orders of magnitude yet purges completed within ~10 s{' '}
-        <em>(verified, 2014)</em>. By 2025 it handled ~60k purges/s (from 2–3k/s in 2018), sends each purge to at least two
-        healthy nodes per POP, and fixed surrogate-key batches that used to expand into single purges{' '}
-        <em>(verified, 2025)</em>.
+        Fastly’s Powderhorn purge system avoids a central bottleneck by broadcasting purges peer-to-peer over UDP and using
+        gossip (Bimodal Multicast) to heal dropped packets—even during a firewall partition that raised p95 purge latency by
+        100×, purges still completed across the fleet within ~10 s <em>(verified, 2014)</em>. By 2025 it scaled to ~60k
+        purges/s (up from 2–3k/s in 2018), routes every purge to at least two healthy nodes per POP, and redesigned
+        surrogate-key batching so tagged purges no longer fan out into individual URL purges <em>(verified, 2025)</em>.
       </>
     ),
   },
@@ -270,9 +363,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Full control and full responsibility: request coalescing (Varnish’s waiting list), grace mode for
-        stale-while-revalidate and stale-if-error, parent selection by consistent hash for a shield layer{' '}
-        <em>(unverified feature names)</em>.
+        Maximum flexibility, zero guardrails out of the box: you must explicitly wire up request coalescing (Varnish’s
+        waiting list to stop concurrent miss herds), grace mode (enabling stale-while-revalidate and stale-if-error), and
+        consistent-hash parent selection to assemble your own shield tier <em>(unverified feature names)</em>.
       </>
     ),
   },
@@ -291,13 +384,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Per partitioned prefix: “at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests per second”, scaling
-        “gradually and not instantaneous”, 503 Slow Down while scaling; the slash is not special; hashing a character into
-        the start of the key spreads load; small-object first-byte latency roughly 100–200 ms{' '}
-        <em>(verified Dec 2026)</em>. S3 uses erasure coding (k data + m parity shards, readable with any k), spreads each
-        customer’s objects over many drives, and manages “heat” across millions of drives{' '}
-        <em>(verified, Warfield 2023)</em>. Multipart: incomplete uploads keep consuming storage until aborted (lifecycle
-        rule) <em>(unverified)</em>.
+        Each partitioned key prefix supports “at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests per second”,
+        and S3 splits hot prefixes “gradually and not instantaneous”, returning <code>503 Slow Down</code> during ramp-up.
+        Slashes are not special delimiters—hashing leading characters spreads load evenly. Expect ~100–200 ms first-byte
+        latency on small objects <em>(verified Dec 2026)</em>. Internally, S3 erasure-codes blobs into k data + m parity
+        shards (readable from any k) spread across huge drive fleets to smooth IOPS “heat” across millions of spinning disks{' '}
+        <em>(verified, Warfield 2023)</em>. Always set a lifecycle rule to abort incomplete multipart uploads so orphan parts
+        stop accruing storage charges <em>(unverified)</em>.
       </>
     ),
   },
@@ -316,8 +409,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Redundancy is a per-account choice: LRS (one datacenter), ZRS (three zones), GRS/GZRS (secondary region,
-        asynchronous) <em>(unverified)</em>. RA-GRS secondary reads can lag.
+        Durability scope is configured per storage account: LRS keeps all copies inside a single datacenter (vulnerable to an
+        AZ/facility outage), ZRS spreads synchronously across three availability zones, and GRS/GZRS replicates asynchronously
+        to a paired secondary region <em>(unverified)</em>. Reading from the secondary region via RA-GRS can lag behind recent
+        primary writes.
       </>
     ),
   },
@@ -336,8 +431,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Location type decides zones/regions; strong global consistency for object operations <em>(unverified)</em>; Google
-        documents ramp-up guidance for request rates and warns against sequential names <em>(unverified)</em>.
+        Bucket location type controls single-region vs. dual-region vs. multi-region placement; both object reads and metadata
+        listings are strongly consistent <em>(unverified)</em>. Like S3, GCS auto-shards key ranges as traffic climbs, so
+        monotonically increasing or timestamp-leading filenames bunch writes into one hot range and slow ramp-up{' '}
+        <em>(unverified)</em>.
       </>
     ),
   },
@@ -356,9 +453,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        EC profiles set <code>k</code>, <code>m</code> and <code>crush-failure-domain</code> (Ceph) or erasure sets across
-        drives/nodes (MinIO) <em>(unverified)</em>; misplacing fragments relative to AZs is exactly the RS(10,4)-over-3-AZs
-        trap. Repair traffic competes with client traffic unless throttled.
+        You directly configure erasure-coding profiles—choosing <code>k</code>, <code>m</code>, and{' '}
+        <code>crush-failure-domain</code> in Ceph or erasure sets across drives/nodes in MinIO <em>(unverified)</em>. If you
+        stripe more than <code>m</code> fragments into one AZ (the exact RS(10,4)-over-3-AZs trap), a zone outage takes data
+        offline. You must also throttle background disk repair so rebuild reads do not saturate live client reads.
       </>
     ),
   },
@@ -377,8 +475,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        S3-compatible, no egress fees, billed per operation class and storage <em>(unverified)</em>; changes the shield
-        economics because origin transfer is free to anywhere.
+        S3-compatible object storage with $0 internet egress fees, billed instead by stored GB and Class A (writes/lists) /
+        Class B (reads) operation counts <em>(unverified)</em>. Removing origin-egress charges flips shield economics: you add
+        a shield for latency and origin-QPS protection rather than to escape a $0.09/GB cloud transfer tax.
       </>
     ),
   },
@@ -398,31 +497,31 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Model weights are a CDN problem at autoscale',
-    text: 'Hundreds of GPU nodes starting at once each pull tens to hundreds of GB of safetensors from one bucket prefix: that is a purge-all refill against origin. Use a regional shield/cache (node-local or in-cluster P2P), parallel ranged GETs, hashed prefixes, and pre-warm before scale-out; the S3 per-prefix ceiling (verified) applies to the shard files.',
+    text: 'When hundreds of GPU pods boot simultaneously, each pulls tens to hundreds of GB of safetensors weights from the same bucket prefix—acting exactly like a global purge-all refill storm against origin. Mitigate it with a regional cache/shield (node-local NVMe or in-cluster P2P), parallel ranged GETs, hashed key prefixes, and pre-warming before traffic shifts; S3’s 11k GET/s per-prefix ceiling (verified) applies directly to weight shard files.',
   },
   {
     concept: 'Training data: the small-file tax',
-    text: 'Millions of 50 KB samples mean millions of GETs at ~100–200 ms first byte (verified, S3 docs); pack samples into large shards (tar/Parquet/WebDataset-style) so throughput is bandwidth-bound, not request-bound. The same packing is why object stores pack small objects into extents before erasure coding.',
+    text: 'Reading millions of tiny 50 KB training samples directly from S3 forces millions of metadata lookups at ~100–200 ms first-byte latency (verified, S3 docs), starving GPUs on IOPS instead of network bandwidth. Pack samples into large sequential shards (tar, Parquet, or WebDataset)—the exact same reason object stores pack small blobs into large extents before erasure coding.',
   },
   {
     concept: 'Checkpoints are multipart uploads under a deadline',
-    text: 'A 1 TB checkpoint written by many ranks is a multipart upload; incomplete uploads must be aborted, and EC write amplification (k+m)/k plus cross-AZ placement sets checkpoint cost.',
+    text: 'A 1 TB distributed training checkpoint flushed by hundreds of GPU ranks is a high-concurrency multipart upload. Always attach lifecycle rules to abort failed uploads, and remember that erasure-coding write amplification ((k + m)/k) plus cross-AZ placement directly determines how much network bandwidth and storage cost each checkpoint consumes.',
   },
   {
     concept: 'Vector index snapshots and object-storage-native databases',
-    text: 'They serve queries from S3 with local NVMe/RAM caches: the edge-hit / shield-hit / origin waterfall is the same math, and cold-query p95 is the origin class.',
+    text: 'Modern lakehouses and object-backed vector stores keep authoritative data in S3 while caching hot blocks in local RAM/NVMe. Their performance follows the exact same tiered waterfall (local hit → shared shield hit → object-store fetch), meaning cold-query p95 latency is bounded by S3’s origin-fetch class.',
   },
   {
     concept: 'Response caching needs a cache key',
-    text: 'Caching generated images or deterministic completions at the CDN works only with a normalised key (model, prompt hash, parameters), never with per-user tokens in the URL; signed URLs for generated artifacts must keep the signature out of the key.',
+    text: 'Caching generated images, TTS audio, or deterministic LLM completions at the CDN only works when the cache key is normalized to (model, prompt hash, parameters). Never leave per-user auth tokens in the URL, and strip signatures from signed artifact URLs before cache lookup.',
   },
   {
     concept: 'Inference routing reuses edge routing',
-    text: 'Anycast or GeoDNS to the nearest GPU region, with failover windows (BGP seconds vs DNS TTL) and neighbour-capacity checks, because the neighbour region’s GPUs are a fixed pool.',
+    text: 'Steering global inference traffic to the nearest GPU region uses the same Anycast vs. GeoDNS trade-offs—BGP withdrawal takes seconds while DNS waits on resolver TTLs—plus strict N+1 neighbor capacity planning because GPU pools cannot autoscale instantaneously when a region goes dark.',
   },
   {
     concept: 'Egress dominates serving generated media',
-    text: 'Image/video generation products pay per-GB delivery; origin-to-CDN transfer pricing (same cloud vs not) and shield hit ratio decide margin.',
+    text: 'Products serving AI-generated images, audio, and video live or die on per-GB delivery margins. Whether your object store sits on the same cloud as the CDN ($0 origin transfer) or across clouds ($0.09/GB) plus your Origin Shield hit ratio directly determines unit economics.',
   },
 ];
 
@@ -524,19 +623,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Durability / failure domains',
     comment: (
       <>
-        Fourteen fragments over three zones is 5/5/4. RS(10,4) can lose any four; a zone holding five takes the stripe below{' '}
-        <code>k = 10</code> readable fragments. For two thirds of stripes, losing AZ a or AZ b makes the object unreadable
-        until the zone returns, and permanent loss of that zone loses them. “Spread across zones” is not the same as
-        “survives a zone”: the rule is fragments per failure domain ≤ <code>m</code>. The 1.4× overhead that makes this
-        cheap is exactly what removes the zone tolerance.
+        Spreading 14 total fragments across 3 availability zones forces a <code>5 / 5 / 4</code> split. Reed–Solomon{' '}
+        <code>RS(10,4)</code> needs any <code>k = 10</code> fragments to read an object, meaning it can lose at most{' '}
+        <code>m = 4</code> fragments. When an AZ holding 5 fragments goes offline, only 9 survive—below <code>k = 10</code>.
+        For two-thirds of all stripes, losing AZ a or AZ b makes objects completely unreadable until the zone returns, and a
+        permanent zone loss destroys them. “Spread across zones” does not guarantee zone survival; the hard rule is{' '}
+        <strong>fragments per failure domain ≤ m</strong>.
       </>
     ),
     fix: (
       <>
-        Choose geometry and placement together: RS(6,3) as 3/3/3 (1.5×) survives one AZ with zero spare; RS(12,6) as 6/6/6
-        (1.5×) or RS(9,6)-style layouts give spare tolerance at higher overhead; or keep hot/small objects 3× replicated and
-        put warm objects on wide EC with a cross-zone XOR (f4 used 2.1× across datacenters). Reserve repair bandwidth: one
-        20 TB disk under RS(10,4) needs ≈ 200 TB of repair reads.
+        Choose erasure-coding geometry and AZ placement together: <code>RS(6,3)</code> laid out as <code>3 / 3 / 3</code>{' '}
+        (<code>1.5×</code> raw space) survives losing 1 full AZ with zero spare parity left; wider parity like{' '}
+        <code>RS(12,6)</code> (<code>6 / 6 / 6</code>, <code>1.5×</code>) or <code>RS(9,6)</code> adds extra headroom against
+        a concurrent disk failure. Alternatively, keep hot/small objects 3× replicated and move warm data to wide EC with
+        cross-zone XOR (Facebook f4 reached <code>2.1×</code> across datacenters). Also budget repair bandwidth: rebuilding
+        one dead 20 TB drive under <code>RS(10,4)</code> reads <code>k × 20 TB ≈ 200 TB</code> across surviving hosts.
       </>
     ),
   },
@@ -547,18 +649,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Cache key',
     comment: (
       <>
-        A five-minute signed URL contains <code>Expires</code> and <code>Signature</code> query parameters, so every buyer
-        and every refresh produces a new URL. Caching “on the full URL” gives a hit ratio near zero for downloads: the CDN
-        proxies every byte from the object store in us-east, EU/APAC downloads stay slow, and origin egress is paid per
-        request. It also fills edge caches with single-use entries that evict product images.
+        A 5-minute signed URL appends unique <code>Expires</code> and <code>Signature</code> query parameters for every buyer
+        and every page refresh. Telling the CDN to cache “on the full URL” means no two buyers ever share a cache key: hit
+        ratio drops to ~0%, every download streams directly from us-east (keeping EU and APAC slow and racking up origin
+        egress), and single-use download files flood edge caches and evict hot product images.
       </>
     ),
     fix: (
       <>
-        Authorise at the edge, cache on the object: exclude the signature, expiry and token parameters from the cache key (or
-        use signed cookies / a signed policy over a path prefix) and let the CDN validate the signature before serving the
-        cached object. Keep downloads <code>private</code> to browsers (<code>Cache-Control: private</code> downstream) while
-        the CDN caches them under a normalised key. Measure hit ratio per content class.
+        Separate authorization from caching: validate the signature at the CDN edge first, then strip <code>Expires</code>,{' '}
+        <code>Signature</code>, and auth tokens from the cache key (or switch to signed cookies / a signed path policy over{' '}
+        <code>/downloads/*</code> so URLs stay clean). Send <code>Cache-Control: private</code> to end-user browsers while
+        letting the CDN share the normalized object across authorized buyers, and monitor hit ratio separately per content
+        class.
       </>
     ),
   },
@@ -569,18 +672,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Purge blast radius',
     comment: (
       <>
-        Purging <code>/*</code> to refresh CSS and JS also evicts every product image and every cached download, twelve times a
-        day. Each purge sends the next request for every popular object to origin at once, including image resizing for every
-        hot thumbnail; the edges re-warm only after the busiest minutes of traffic have paid the latency. One invalidation
-        path is cheap to submit, but the blast radius is the whole distribution.
+        Running a wildcard <code>/*</code> purge 12 times a day just to refresh CSS and JS wipes every cached product image
+        and digital download across every global PoP at the same instant. All subsequent requests slam origin simultaneously—
+        triggering expensive on-the-fly image resizing for every popular thumbnail and degrading storefront latency for
+        minutes while edges re-warm. Submitting one wildcard path looks cheap on the CDN invoice, but its blast radius is the
+        entire distribution.
       </>
     ),
     fix: (
       <>
-        Ship assets with content-hashed file names and <code>Cache-Control: public, max-age=31536000, immutable</code>; HTML
-        references the new names, so deploys need no purge. If something mutable must be invalidated, purge by tag or path,
-        and prefer soft purge (serve stale while revalidating). Enable an origin shield and request collapsing so any purge
-        refills once per object, not once per PoP.
+        Give static CSS/JS content-hashed filenames (e.g., <code>app.a9f3.js</code>) with{' '}
+        <code>Cache-Control: public, max-age=31536000, immutable</code> so HTML simply points to new hashes and deploys need
+        zero purges (while in-flight pages keep fetching the old hash cleanly). For truly mutable documents, purge narrowly
+        by <code>Cache-Tag</code> or exact path using soft purge (serve stale while revalidating), and enable an Origin Shield
+        plus request collapsing so any purge refills origin once per object instead of once per PoP.
       </>
     ),
   },
@@ -591,17 +696,18 @@ export const flaws: DesignFlaw[] = [
     category: 'Edge routing',
     comment: (
       <>
-        Health checks change what the GeoDNS provider answers from now on; they cannot recall answers already cached by
-        resolvers. With a one-hour TTL, users of a failed edge keep connecting to it for up to an hour (half an hour on
-        average), and some resolvers hold answers past the TTL. A region-wide edge failure becomes a regional outage measured
-        in tens of minutes. The DNS query cost saved is small next to that.
+        GeoDNS health checks only update answers for <em>new</em> DNS lookups; they cannot reach out and erase records
+        already cached in ISP and corporate recursive resolvers. With a 3,600 s (1-hour) TTL, users routed to a dead regional
+        edge stay stuck hitting it for 30 minutes on average (up to a full hour, plus longer for resolvers that ignore TTLs).
+        Saving a tiny amount on DNS query fees turns a localized PoP outage into a half-hour regional incident.
       </>
     ),
     fix: (
       <>
-        Use a 30–60 s TTL on the CDN hostname, or rely on the CDN’s anycast addressing so failover is a route withdrawal
-        measured in seconds; keep health checks that test upstream reachability, not just PoP liveness (gray failure).
-        Rehearse an edge-region drain and measure time-to-shift.
+        Lower the GeoDNS hostname TTL to 30–60 s—or better yet, use the CDN’s Anycast IP routing so an unhealthy edge
+        withdraws its BGP route and shifts traffic in seconds. Make sure health checks probe end-to-end upstream reachability
+        (not just PoP ping liveness) to catch gray failures, enable <code>stale-if-error</code>, and run scheduled edge-drain
+        drills to verify real time-to-shift.
       </>
     ),
   },
@@ -667,22 +773,33 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Versioned immutable assets',
         midLevel: '“Purge only CSS and JS.”',
-        signal: 'Content-hashed names, max-age=31536000, immutable, HTML points to new names; old names stay valid for in-flight pages.',
+        signal:
+          'Publish static assets with content-hashed names (app.a9f3.js) and Cache-Control: max-age=31536000, immutable. New HTML references the new hashes while old filenames remain cached so users mid-page-load never get broken mixed versions.',
         redFlag: '“Lower all TTLs to 60 s.”',
       },
       {
         criterion: 'Mutable content strategy',
-        signal: 'HTML short TTL or tag purge; soft purge / stale-while-revalidate at the CDN; conditional GETs make revalidation cheap.',
+        signal:
+          'Give HTML a short TTL or narrow Cache-Tag purge, and use soft purge / stale-while-revalidate at the CDN so users never block on origin while edges revalidate cheaply via conditional GETs (304 Not Modified).',
       },
       {
         criterion: 'Blast-radius math',
-        signal: 'Purge-all refill = one fetch per (cache, object) pair without a shield; shield + request collapsing makes it one per object; compare peak vs origin capacity.',
+        signal:
+          'Quantify the refill storm: without a shield, purge-all triggers one origin fetch per (PoP, object) pair; turning on Origin Shield + request collapsing reduces it to one fetch per object, which you compare directly against origin capacity.',
       },
-      { criterion: 'Cache key hygiene', signal: 'Strip tracking params, normalise Accept-Encoding, avoid Vary: Cookie.' },
-      { criterion: 'Verification', signal: 'Hit ratio per content class, origin req/s and shield hit after each deploy as release metrics.' },
+      {
+        criterion: 'Cache key hygiene',
+        signal:
+          'Normalize cache keys by stripping utm_* tracking params, normalizing Accept-Encoding, and avoiding Vary: Cookie so deploys and traffic spikes do not fragment edge RAM.',
+      },
+      {
+        criterion: 'Verification',
+        signal:
+          'Track hit ratio by content class (static vs. images vs. HTML), origin req/s, and shield hit ratio on a deploy dashboard so regressions are caught immediately.',
+      },
     ],
     modelAnswer:
-      'Content-hashed assets with immutable caching, HTML on short TTL with soft tag purge, shield + collapsing on, release dashboard of origin req/s; purge-all reserved for incidents with a runbook.',
+      'Serve CSS/JS/images under content-hashed immutable filenames (max-age=31536000, immutable) so deploys upload new keys and never purge them—guaranteeing old HTML never loads mismatched new bundles. Put mutable HTML on a short TTL with tag-based soft purge (serving stale while doing cheap conditional 304 revalidations). Enable Origin Shield and request collapsing so any targeted purge refills origin once per object rather than once per PoP, normalize cache keys (strip tracking params, no Vary: Cookie), watch per-class hit ratio and origin req/s per deploy, and restrict /* hard purges to an incident runbook.',
   },
   {
     id: 'mastery-11-object-storage-cdn-edge-region-down',
@@ -696,25 +813,33 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Routing mechanics',
         midLevel: '“Lower the TTL.”',
-        signal: 'Anycast: route withdrawal + BGP convergence, seconds; GeoDNS: health-check detection + resolver TTL + resolvers that over-hold; mixed fleets see both.',
+        signal:
+          'Explain the two recovery speeds: Anycast shifts users in ~20 s via BGP route withdrawal (resetting active TCP sockets), whereas GeoDNS waits for health-check detection + cached resolver TTL + stubborn resolvers that hold IPs past TTL—mixed fleets exhibit both.',
         redFlag: '“DNS failover is instant.”',
       },
       {
         criterion: 'Gray failure',
-        signal: 'A PoP that is announced but cannot reach upstream keeps attracting traffic; health checks must test the data path and withdraw routes automatically.',
+        signal:
+          'Call out the silent trap: a PoP that stays announced in BGP/DNS while losing its link to origin keeps attracting EU users and failing every cache miss. Health checks must verify upstream data-path reachability and automatically withdraw routes, backed by stale-if-error.',
       },
       {
         criterion: 'Capacity',
-        signal: 'Neighbour region must absorb the failed share; plan N+1 by region, pre-warm via shield/tiered cache so rerouted users do not also miss.',
+        signal:
+          'Explain why NA ran hot: NA absorbed EU’s 35% traffic share on top of its own peak. Size regional edges for N+1 regional failure and keep an Origin Shield warm so rerouted EU users do not trigger a cold-cache miss storm on NA.',
       },
       {
         criterion: 'Latency trade-off',
-        signal: 'Anycast’s ~20% suboptimal mapping vs GeoDNS resolver mis-mapping; ECS (EDNS Client Subnet) and measurement-driven mapping (ECS: unverified detail).',
+        signal:
+          'Contrast Anycast’s ~20% suboptimal routing (BGP optimizes AS hops, not ms) against GeoDNS resolver mis-mapping; mention EDNS Client Subnet (ECS) and measurement-driven routing as mitigations (ECS: unverified detail).',
       },
-      { criterion: 'Rehearsal', signal: 'Regular region drains with measured time-to-shift and error budget.' },
+      {
+        criterion: 'Rehearsal',
+        signal:
+          'Run quarterly regional edge-drain drills and track actual time-to-shift and error-budget impact rather than assuming failover works.',
+      },
     ],
     modelAnswer:
-      'Anycast (or short-TTL DNS with anycast DNS servers), automated route withdrawal on data-path health, N+1 regional edge capacity, shield to keep rerouted traffic warm, quarterly drain drills.',
+      'Users recovering in ~20 s were routed via Anycast (BGP route withdrawal), while the 40-minute tail came from GeoDNS recursive resolvers caching a long TTL (plus resolvers that over-hold expired records). NA ran hot because it had to absorb EU’s 35% share on top of its own peak. Fix it by standardizing on Anycast (or 30–60 s TTL behind anycast DNS), wiring data-path health checks that automatically withdraw BGP routes on upstream gray failures, enabling stale-if-error, provisioning N+1 regional edge capacity with a warm Origin Shield so rerouted traffic stays cached, and running quarterly region-drain drills.',
   },
   {
     id: 'mastery-11-object-storage-cdn-ec-vs-replication',
@@ -727,25 +852,33 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Geometry vs failure domain',
-        signal: 'Fragments per AZ ≤ m; RS(6,3) 3/3/3 = 1.5× survives an AZ with zero spare; wider parity for spare; RS(10,4) over 3 AZs does not survive an AZ.',
+        signal:
+          'Apply the hard rule fragments per AZ ≤ m: RS(6,3) placed 3/3/3 (1.5×, 30 PB raw) survives losing 1 full AZ with zero spare parity; wider parity (e.g., RS(9,6)) buys extra headroom at higher overhead. Explicitly reject RS(10,4) over 3 AZs (5/5/4 fails when a 5-fragment AZ dies).',
         redFlag: '“RS(10,4) everywhere, it’s 1.4×.”',
       },
       {
         criterion: 'Repair cost',
-        signal: 'Repair reads k× the lost bytes; disk rebuild time vs exposure window; throttle vs client p99; cross-AZ bytes.',
+        signal:
+          'Highlight the hidden network tax: rebuilding one failed disk reads k× the lost bytes across surviving nodes (increasing the exposure window to a second failure), requires throttled repair bandwidth so client p99 stays healthy, and incurs heavy cross-AZ bytes on permanent zone loss.',
       },
       {
         criterion: 'Hot vs warm tiering',
-        signal: 'Keep hot/small objects replicated (cheap reads, no decode), age into EC (Facebook Haystack → f4 3.6 → 2.1).',
+        signal:
+          'Tier by temperature rather than converting everything blindly: keep recently uploaded hot blobs and small objects 3× replicated (low latency, zero parity decode), and transition colder media to erasure coding (like Facebook Haystack → f4 dropping 3.6× to 2.1×).',
       },
-      { criterion: 'Small objects', signal: 'Pack into large extents/volumes before coding; per-object metadata cost.' },
+      {
+        criterion: 'Small objects',
+        signal:
+          'Pack small media files into large immutable extents/volumes before erasure coding to avoid tiny-fragment IOPS and per-object metadata bloat.',
+      },
       {
         criterion: 'Degraded reads and tail latency',
-        signal: 'Reads during an AZ outage reconstruct from parity across AZs; size CPU and network for it.',
+        signal:
+          'Explain what worsens during an AZ outage: reads hitting missing data chunks must pull k surviving fragments across AZs and run parity reconstruction—requiring budgeted CPU and cross-AZ network headroom.',
       },
     ],
     modelAnswer:
-      'Replicated hot tier for the first N days and small objects; warm tier RS(6,3) 3/3/3 or a locally repairable code to cut repair reads; repair bandwidth budgeted; quantified savings (20 PB: 60 PB raw → ~30–36 PB raw) and the new AZ-outage behaviour.',
+      'Split by object temperature instead of blindly applying RS(10,4) everywhere. Keep hot recent uploads and tiny objects 3× replicated so reads stay fast without parity decode, and pack warm media into large extents using RS(6,3) placed 3/3/3 across the 3 AZs (or a locally repairable code to cut rebuild traffic)—shrinking 20 PB logical from 60 PB raw down to ~30–36 PB raw while still obeying fragments/AZ ≤ m. Explicitly call out what gets worse: rebuilding a failed drive reads k× as much data (extending the vulnerable window unless repair bandwidth is reserved), losing an AZ leaves zero spare parity under RS(6,3), and degraded reads add cross-AZ latency and parity CPU.',
   },
 ];
 
@@ -761,28 +894,33 @@ export const mcq: MultipleChoiceExercise = {
       id: 'exclude-sig',
       text: 'Exclude the signature and expiry query parameters from the cache key and validate the signature at the edge.',
       correct: true,
-      explanation: 'The cached object is shared by key; authorisation is still checked per request.',
+      explanation:
+        'Correct: edge nodes check each buyer’s signature before serving, then look up the file under the normalized path key so all authorized buyers share one cached copy.',
     },
     {
       id: 'signed-cookies',
       text: 'Use signed cookies (or a signed policy over a path prefix) instead of per-URL signatures.',
       correct: true,
-      explanation: 'URLs become stable, so the cache key is the object path.',
+      explanation:
+        'Correct: moving auth into a signed cookie keeps the URL identical for every buyer, so the CDN caches cleanly on the object path without exposing the file publicly.',
     },
     {
       id: 'ttl-7d',
       text: 'Raise the edge TTL from 1 day to 7 days.',
-      explanation: 'Wrong: every URL is still unique; TTL cannot help a key that is never requested twice.',
+      explanation:
+        'Wrong: because every 5-minute signed URL generates a brand-new cache key, nobody ever requests the same key twice—a 7-day TTL just keeps single-use garbage in cache longer.',
     },
     {
       id: 'shield',
       text: 'Add an origin shield.',
-      explanation: 'Wrong: the shield would also see unique keys; it reduces origin load only for repeated keys.',
+      explanation:
+        'Wrong: an Origin Shield only merges misses that share the same cache key. Unique per-user URLs miss at the shield just like they miss at the edge.',
     },
     {
       id: 'purge',
       text: 'Purge the download path after each purchase.',
-      explanation: 'Wrong: purging lowers hit ratio further and does nothing for key uniqueness.',
+      explanation:
+        'Wrong: purging evicts cached objects, reducing hit ratio even further without fixing why every URL is a distinct cache key.',
     },
   ],
 };

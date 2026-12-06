@@ -7,6 +7,194 @@ import type {
   TradeoffCriterion,
   TradeoffOption,
 } from '@/components/lab';
+import { HintTerm } from './Simulator';
+
+// ===========================================================================
+// §0 Clarity framing (Why this exists, Request walkthrough, Mechanics)
+
+export interface WhyCard {
+  label: string;
+  tone: 'wall' | 'fix' | 'avoid';
+  text: string;
+}
+
+export const whyThisExists: WhyCard[] = [
+  {
+    label: 'The wall',
+    tone: 'wall',
+    text: 'A slow downstream dependency cuts capacity (workers ÷ hold time) while CPU looks idle, blinding CPU alerts and autoscaling. Unbounded FIFO queues then spend 100% of worker slots on already-timed-out clients, while retries and cold caches lock the fleet in metastable collapse long after the trigger ends.',
+  },
+  {
+    label: 'The fix',
+    tone: 'fix',
+    text: 'Propagate edge deadlines so every dependency timeout is shorter than what the caller will wait. Bound in-flight work with adaptive concurrency limits or CoDel + LIFO, shed low-criticality load first, isolate dependencies with bulkheads, and page only on multi-window LB-level SLO burn rates.',
+  },
+  {
+    label: 'When not to use it',
+    tone: 'avoid',
+    text: 'Do not shed durable billing, ledger, or ingestion pipelines where dropping events loses money—use bounded queues with end-to-end backpressure (M05). And do not deploy stateful tail-sampling collectors before clean LB-level RED metrics and burn-rate pages are running first.',
+  },
+];
+
+export interface RequestStep {
+  step: number;
+  time: string;
+  stage: string;
+  headline: string;
+  detail: string;
+}
+
+export const requestWalkthrough: RequestStep[] = [
+  {
+    step: 1,
+    time: 't = 0 ms',
+    stage: 'Edge LB ingress',
+    headline: 'POST /checkout tagged P0 · 3.0 s deadline',
+    detail:
+      'Client request enters the load balancer with criticality=P0 (critical) and a 3.0 s end-to-end deadline. The LB starts the user-facing SLI timer (2xx within deadline ÷ valid requests).',
+  },
+  {
+    step: 2,
+    time: 't = 5 ms',
+    stage: 'Admission check',
+    headline: 'Inspect adaptive cap L & queue sojourn time',
+    detail:
+      'The gateway compares in-flight requests against its adaptive concurrency limit and CoDel queue age. Because a tax slowdown shrunk effective capacity, new work cannot sit in a standing FIFO queue.',
+  },
+  {
+    step: 3,
+    time: 't = 8 ms',
+    stage: 'Criticality shedding',
+    headline: 'Shed P3 recommendations fast (503)',
+    detail:
+      'Low-priority P3 recommendation and prefetch calls are rejected immediately with 503 + Retry-After (kept out of success p99, counted as bad in SLI), preserving worker slots for P0 checkout.',
+  },
+  {
+    step: 4,
+    time: 't = 400 ms',
+    stage: 'Bulkhead & trace',
+    headline: 'Propagate 2.6 s deadline · tail-sample slow/err',
+    detail:
+      'Checkout passes its remaining 2.6 s deadline into the isolated tax bulkhead (per-call timeout 500 ms < 2.6 s). On error or slow p99, all spans route by trace_id to one collector for tail sampling.',
+  },
+];
+
+export type MechanicCategory = 'Queueing & Collapse' | 'Admission & Isolation' | 'Observability';
+
+export interface MechanicCard {
+  id: string;
+  category: MechanicCategory;
+  title: string;
+  summary: string;
+  definition: string;
+  howItWorks: string;
+  catchAtScale: string;
+}
+
+export const MECHANIC_CATEGORIES: readonly MechanicCategory[] = [
+  'Queueing & Collapse',
+  'Admission & Isolation',
+  'Observability',
+] as const;
+
+export const mechanics: MechanicCard[] = [
+  {
+    id: 'littles-law',
+    category: 'Queueing & Collapse',
+    title: 'Little’s Law (in-flight = λ × hold) & longer-hold overload',
+    summary: 'Why a 20× slower dependency cuts capacity 20× while CPU sits near idle.',
+    definition:
+      'Little’s Law states that the average number of requests inside a system equals arrival rate times average hold time (L = λ × W). Turning it around gives maximum throughput: capacity μ = worker slots ÷ hold time. Overload happens either when arrivals λ spike OR when hold time W stretches while traffic stays flat.',
+    howItWorks:
+      'Suppose checkout has 400 worker threads and each request takes 40 ms CPU + 60 ms tax RPC = 100 ms hold. Healthy capacity is 400 ÷ 0.1 s = 4,000 req/s. If tax slows to 2.0 s, hold jumps to 2.04 s and capacity collapses to 400 ÷ 2.04 s ≈ 196 req/s—even though incoming traffic never changed. Because threads spend 98% of their time parked waiting on sockets, fleet CPU drops toward 0%.',
+    catchAtScale:
+      'CPU-based alerts stay silent and CPU-based autoscalers refuse to scale (or worse, adding pods just sends more concurrent calls into the already-choking dependency). You must track worker-pool occupancy and queue wait, not just CPU.',
+  },
+  {
+    id: 'goodput-knee',
+    category: 'Queueing & Collapse',
+    title: 'Goodput vs. Throughput, the M/M/c knee & standing FIFO queues',
+    summary: 'Why “never reject” queues spend 100% of worker capacity on already-abandoned clients.',
+    definition:
+      'Throughput counts every request the server finishes; goodput counts only error-free responses that arrive before the client’s timeout T_c. Under queueing theory (Sakasegawa’s M/M/c model), wait time stays flat at low utilisation ρ, then shoots up exponentially past the “knee” near ρ → 1.',
+    howItWorks:
+      'Imagine 200 workers serving 1,000 req/s with a 1 s client timeout. A 30 s slowdown leaves 20,000 requests piled up in an unbounded FIFO queue. FIFO serves the oldest request first—which has already been waiting 12 seconds. The client gave up 11 seconds ago, so the worker finishes a response nobody will read while fresh arrivals sit at the back of the line and expire too. Throughput looks healthy at 1,000/s while goodput is 0/s.',
+    catchAtScale:
+      'Pooling more workers (c = 200 vs c = 1) pushes the knee closer to ρ = 1, which hides trouble until the last moment—then makes the cliff sharper. Meanwhile, fast 503 rejections lower median latency if you accidentally average them into success latency, masking the outage.',
+  },
+  {
+    id: 'metastable',
+    category: 'Queueing & Collapse',
+    title: 'Metastable failures: trigger vs. sustaining effects',
+    summary: 'Why fixing the original fault does not bring the service back up.',
+    definition:
+      'A metastable failure happens when a temporary trigger pushes a system from its healthy equilibrium into a broken equilibrium where internal feedback loops (sustaining effects) keep offered load above capacity even after the trigger disappears.',
+    howItWorks:
+      'Three common sustaining loops: (1) Retries: a 30 s surge causes timeouts; even after traffic returns to 2,000 req/s, 3 retries per failure push offered load to ~6,000–8,000 req/s (retry backoff/jitter mechanics are covered in B2). (2) Stale queue backlog: draining a 168k-request FIFO backlog wastes minutes of full capacity while new arrivals time out behind it. (3) Cold cache (Slack 2-22-22): a cache flush floods the DB; queries time out, and because timed-out queries never refill the cache, hit rate stays stuck at 20% forever.',
+    catchAtScale:
+      'Rolling back a bad deploy or waiting for the spike to pass will not recover a metastable outage. You must actively cut offered load well below capacity (edge shedding / boot throttling), let queues drain and caches refill, and ramp traffic back up in small steps so you do not overshoot back into collapse.',
+  },
+  {
+    id: 'admission-modes',
+    category: 'Admission & Isolation',
+    title: 'Admission modes: Unbounded FIFO vs. Fixed cap vs. CoDel+LIFO vs. Adaptive limits',
+    summary: 'How modern proxies decide when to queue, when to drop, and what concurrency cap L to set.',
+    definition:
+      'Admission control bounds how many requests enter a service so goodput stays flat instead of collapsing. The four strategies trade simplicity against how well they track changing latency.',
+    howItWorks:
+      '• Unbounded FIFO: accepts everything; guarantees stale work and OOM under sustained overload.\n• Fixed cap L: rejects over L with 503. Easy to configure, but if L = 1,000 was sized for 50 ms latency, a 2 s slowdown turns L into 10+ seconds of queue wait.\n• CoDel + Adaptive LIFO (Facebook): once minimum queue sojourn stays above a short target (e.g. 5–100 ms), switch from FIFO to LIFO (serve newest requests first so served clients are still waiting) and drop queued entries older than the target.\n• Adaptive limits (Envoy gradient / AIMD / Uber Vegas): continuously adjust L from latency. Envoy computes gradient = (minRTT + B) / sampleRTT and updates L_new = gradient × L_old + √L. When latency spikes, gradient < 1 shrinks L; when healthy, +√L probes upward. AIMD adds linearly and halves on spikes; Vegas tracks queue depth from RTT inflation.',
+    catchAtScale:
+      'Latency-driven adaptive limiters cannot distinguish “my own CPU is overloaded” from “my downstream dependency is slow”—both raise sampleRTT. Always set a concurrency floor (e.g. CPU core count as in Uber Cinnamon), periodically re-measure minRTT with jitter across hosts, and pair the limiter with timeouts and breakers.',
+  },
+  {
+    id: 'deadline-propagation',
+    category: 'Admission & Isolation',
+    title: 'Deadline propagation & preventing timeout inversion',
+    summary: 'Stop downstream workers from burning seconds on a request the edge already timed out.',
+    definition:
+      'Timeout inversion occurs when a downstream RPC timeout (e.g. an HTTP client’s default 30 s) is longer than the upstream caller’s deadline (e.g. a 3 s edge load balancer timeout). Deadline propagation passes the remaining time budget across every hop in a header (such as gRPC’s grpc-timeout).',
+    howItWorks:
+      'POST /checkout arrives at the edge with a 3,000 ms deadline. After 400 ms spent in auth and cart lookup, checkout has 2,600 ms left. Before calling the tax service, checkout computes per-call timeout = min(remaining − margin, 2 × p99.9) = 500 ms and sends deadline=2600ms downstream. If a request sat in a queue for 3.1 s, the worker checks the deadline on dequeue, sees remaining ≤ 0, and drops it immediately without calling tax or burning CPU.',
+    catchAtScale:
+      'Always propagate remaining duration (e.g. 2,600 ms left), not an absolute wall-clock timestamp—clock skew between hosts (M07) can make a healthy request look expired or give a stale request extra seconds. And remember: non-idempotent writes (like payment capture) still need idempotency keys when timed out mid-flight.',
+  },
+  {
+    id: 'bulkheads-criticality-breakers',
+    category: 'Admission & Isolation',
+    title: 'Bulkheads, criticality-aware shedding (4 buckets) & circuit breakers',
+    summary: 'Keep decorative dependencies from killing checkout, and remember that slow ≠ failed without a timeout.',
+    definition:
+      'Three isolation tools work together: bulkheads partition worker/connection pools per dependency; criticality shedding tags requests into priority tiers so overload drops the least important work first; circuit breakers stop calling a failing dependency and return a fallback while probing periodically.',
+    howItWorks:
+      'Instead of one shared 400-thread pool, checkout allocates separate bulkheads sized via Little’s Law: 150 slots for payments, 100 for tax, 30 for recommendations. Every incoming request carries a criticality header from Netflix’s 4-bucket model: Critical (P0 checkout), Degraded (P1 browse), Best-Effort (P2 personalized recs), Bulk (P3 prefetch/batch). Under overload, P3 and P2 shed first with 503. Meanwhile, recommendations sits behind a 200 ms timeout + circuit breaker (trips open for 10 s at ≥50% errors in 5 s) that falls back to a static bestseller list.',
+    catchAtScale:
+      'A classic failure mode is a breaker with no timeout: if tax hangs for 25 s instead of returning HTTP 500, the breaker sees 0% errors and never opens while every thread blocks. Turn slowness into countable failures with a short timeout (or Resilience4j’s slow-call-rate threshold), and make sure shedding cooperates with CPU autoscaling so shedding doesn’t starve the autoscaler of its scale-out signal.',
+  },
+  {
+    id: 'red-use-burn-rate',
+    category: 'Observability',
+    title: 'RED vs. USE & multi-window multi-burn-rate SLO alerts',
+    summary: 'Page on user pain at the load balancer—never on raw CPU or noisy 1-minute error spikes.',
+    definition:
+      'RED (Rate, Errors, Duration) measures user-facing symptoms at the service edge; USE (Utilisation, Saturation, Errors) measures internal resources (worker pools, queues, connections, CPU) to explain why RED degraded. Error-budget burn rate measures how fast you are consuming your allowed monthly failures: burn = error_rate ÷ (1 − SLO).',
+    howItWorks:
+      'For a 99.9% 30-day SLO, your allowed error budget is 0.1% (1× burn exhausts it in 30 days). A single 1% error rate is 10× burn. Google’s SRE Workbook pairs a long window (catching budget impact) with a short confirmation window (resetting fast when fixed):\n• Fast-burn page: 14.4× over 1 h AND 5 min → burns 2% of the 30-day budget in 1 hour (1.44% error rate for 99.9% SLO).\n• Slow-burn page: 6× over 6 h AND 30 min → burns 5% of the monthly budget in 6 hours.\n• Ticket only: 1× over 3 days AND 6 h → burns 10% over 3 days.',
+    catchAtScale:
+      'Always compute the SLI at the load balancer so client timeouts (504) and fast rejections (503) count as bad—in-process service metrics miss requests that never reached a worker. Add a minimum-request guard for low-traffic services so 2 bad requests at 3 a.m. do not wake an engineer.',
+  },
+  {
+    id: 'head-vs-tail-sampling',
+    category: 'Observability',
+    title: 'Head vs. Tail trace sampling',
+    summary: 'Why 1% head sampling throws away 99% of incident traces—and what tail sampling costs.',
+    definition:
+      'Distributed tracing stitches spans across services via a shared trace_id. Head-based sampling decides whether to keep a trace at request entry before anyone knows if it will fail; tail-based sampling buffers all spans until the trace finishes, then keeps 100% of error and slow traces plus a small baseline sample.',
+    howItWorks:
+      'At 2,000 req/s with 10 spans per trace, 1% head sampling keeps 20 traces/s cheaply, but during a 1% error spike it discards 99% of the failing traces you actually need to debug. With OpenTelemetry Collector tail sampling, a stateless load-balancing exporter tier hashes by trace_id so every span of trace_89f1 lands on the same collector instance. That collector buffers spans in RAM for decision_wait (default 30 s) — holding 2,000 × 10 × 30 = 600,000 spans in memory — then keeps every trace with status=ERROR or latency > 1 s plus 1% of healthy traces.',
+    catchAtScale:
+      'Tail sampling is stateful infrastructure: if spans for one trace scatter across different collectors, decisions break; if traffic spikes 5× during an outage, collector RAM can OOM right when you need traces most. Bound num_traces and decision_wait, and only add tail sampling after edge RED metrics and burn-rate pages are solid.',
+  },
+];
 
 // ===========================================================================
 // §1 brief
@@ -75,27 +263,27 @@ export const lenses = [
 export const naive = [
   {
     claim: '“It’s a capacity problem; autoscale.”',
-    why: 'A slow dependency cuts capacity with CPU near idle, so CPU-based autoscaling never fires, and adding pods adds more callers to the slow dependency. Netflix’s services autoscale on CPU, and they shed low-priority traffic only once CPU reaches the target, so the autoscaler still gets its signal (verified, InfoQ on Netflix 2024): shedding and scaling must cooperate, not compete.',
+    why: 'When a downstream dependency slows down, worker threads park waiting on network I/O so CPU drops near idle—meaning CPU-based autoscaling never triggers. Even if you force-scale, spinning up new pods takes minutes and simply adds more concurrent callers hammering the already-overloaded dependency. Netflix’s services autoscale on CPU, so they only shed low-priority traffic once CPU reaches the autoscaling target, ensuring shedding and scaling cooperate rather than compete (verified, InfoQ on Netflix 2024).',
   },
   {
     claim: '“Queues absorb bursts.”',
-    why: 'Short bursts, yes. A standing queue only adds latency: Facebook found “many of our worst incidents involved large numbers of requests sitting in queues awaiting processing” and moved to a CoDel variant plus adaptive LIFO (verified via The Morning Paper summary of Maurer 2015).',
+    why: 'A small bounded queue absorbs a brief millisecond traffic burst, but a standing queue (where arrivals continuously outpace completions) only adds wait time without adding throughput. Once queue wait exceeds the client timeout, FIFO serves the oldest, already-abandoned requests first. Facebook found “many of our worst incidents involved large numbers of requests sitting in queues awaiting processing” and moved to a CoDel variant plus adaptive LIFO (verified via The Morning Paper summary of Maurer 2015).',
   },
   {
     claim: '“When the trigger is gone, we recover.”',
-    why: 'Slack’s 2-22-22 outage started when a Consul agent rollout flushed cache nodes at peak; a scatter query over every Vitess shard turned misses into superlinear DB load, queries timed out, and timed-out queries could not refill the cache. Pausing the rollout did not help; only throttling client boots (and raising the limit in small steps after the first raise overshot) did (verified, Slack 2022). Huang et al. found 22 such failures across 11 organisations and at least 4 of 15 major AWS outages in a decade were metastable (verified, OSDI 2022 abstract).',
+    why: 'Temporary triggers frequently tip systems into a self-sustaining metastable collapse. Slack’s 2-22-22 outage began when a Consul agent rollout flushed memcached nodes at peak: cache misses triggered a scatter query across every Vitess shard, DB latency exploded, queries timed out, and because timed-out queries could not refill the cache, pausing the rollout did nothing. Only throttling client boots—and raising the cap in small steps after the first raise overshot—broke the loop (verified, Slack 2022). Huang et al. documented 22 such failures across 11 organisations, including at least 4 of 15 major AWS outages in a decade (verified, OSDI 2022 abstract).',
   },
   {
     claim: '“Fast failures are fine for the median.”',
-    why: 'Shedding 60% of traffic makes median latency look excellent because rejections are fast; keep rejected-request latency out of success-latency metrics (verified, AWS Builders’ Library).',
+    why: 'Shedding 60% of incoming traffic with 2 ms HTTP 503s makes aggregate p50 latency look phenomenal right in the middle of a major outage because fast rejections drag the median down. Always separate rejected-request latency from successful-request latency so load shedding cannot disguise slowness (verified, AWS Builders’ Library).',
   },
   {
     claim: '“A circuit breaker protects us.”',
-    why: 'A breaker counts failures; a dependency that is slow, not failing, produces no failures until a timeout turns slowness into errors. Breakers without timeouts never trip (Release It! pairs them for this reason).',
+    why: 'A standard circuit breaker trips on error count or error percentage. If a dependency degrades from 50 ms to 20 seconds without returning HTTP 5xx—and your HTTP client has no short timeout—the breaker observes 0% errors and stays closed while every thread blocks. Turn slowness into countable failures with a timeout shorter than the caller’s deadline, or use a slow-call-rate breaker threshold (Release It! pairs timeouts and breakers for this reason).',
   },
   {
     claim: '“Page on errors > 1% for a minute.”',
-    why: 'For a 99.9% SLO, a 1% error rate is a 10× burn: it pages on a 1-minute blip that used 0.02% of the month’s budget, and stays silent on a 0.5% error rate that exhausts the budget in 6 days. Multi-window burn-rate rules fix both (verified, SRE Workbook).',
+    why: 'Raw short-window error thresholds fail in both directions. Against a 99.9% monthly SLO (0.1% allowed errors), a 1% error rate is a 10× burn: a 1-minute hiccup burns just 0.02% of the month’s budget yet wakes on-call unnecessarily, while a steady 0.5% error leak silently consumes the entire 30-day budget in 6 days without ever crossing 1%. Multi-window burn-rate alerts tie pages directly to how fast error budget is disappearing (verified, SRE Workbook).',
   },
 ];
 
@@ -104,19 +292,19 @@ export const tradeoffs = [
     title: 'Queue vs reject (latency vs availability under overload)',
     mid: '“Put a queue in front so we never drop requests.”',
     signal:
-      'A queue is only useful if its drain time is below the client’s deadline; size it as max queue ≈ capacity × (deadline − service time), drop requests that have been queued too long (CoDel) or whose deadline has passed (deadline propagation), serve newest first when a queue is standing (adaptive LIFO), and state the goal as flat goodput beyond the knee, not zero rejections.',
+      'A queue only helps if its drain time stays below the client’s deadline; size it as max queue ≈ capacity × (deadline − service time). Drop requests that have sat too long (CoDel) or whose propagated deadline already expired, switch to LIFO when a queue is standing so the freshest callers still get answers, and frame the target as flat goodput past the knee rather than zero rejections.',
   },
   {
     title: 'Static vs adaptive limits',
     mid: '“Set max threads to 200 and a rate limit from the load test.”',
     signal:
-      'The safe limit is throughput × latency and both move; adaptive concurrency (TCP-Vegas-like or gradient) lowers the limit when latency rises and protects the dependency, but it cannot tell “I am overloaded” from “my dependency is slow”, so it needs a floor (Uber: CPU cores), reference-latency resets, and a breaker + fallback beside it. Knows Little’s law by heart.',
+      'By Little’s law, safe concurrency equals throughput × latency—and both shift in production. Adaptive limiters (TCP-Vegas or gradient) shrink concurrency automatically when latency climbs, protecting downstream services. Because they cannot tell “I am overloaded” from “my dependency is slow”, pair them with a floor (Uber uses CPU core count), periodic reference-latency resets, and a timeout-backed circuit breaker + fallback.',
   },
   {
     title: 'What to alert on (symptoms vs causes)',
     mid: '“Alert on CPU, memory, error rate and p99 per service.”',
     signal:
-      'Pages only on user-visible symptoms measured where users meet the system (SLI = good/valid at the LB, including timeouts and fast rejects as bad), with multi-window burn-rate rules sized to budget consumption (2% in 1 h pages, 10% in 3 days tickets), a low-traffic guard, and USE dashboards per pool to explain why. Tail-samples traces so the slow 1% are always kept.',
+      'Page strictly on customer-visible symptoms measured at the load balancer (SLI = good ÷ valid, counting 504 timeouts and 503 fast rejects as bad). Use multi-window burn-rate rules tied to budget consumed (2% in 1 h pages; 10% in 3 days tickets) with a low-traffic guard, link directly to per-pool USE dashboards for root-cause diagnosis, and tail-sample traces so 100% of error and slow traces survive.',
   },
 ];
 
@@ -150,10 +338,10 @@ export const options: TradeoffOption[] = [
       <>
         <em>(verified Dec 2026)</em> concurrency can be set up to <strong>1,000</strong> per instance; gcloud/Terraform default to{' '}
         <strong>80 × vCPUs</strong>, the console to <strong>80</strong>, applied only when a service is created. Concurrency is a
-        <em> maximum</em>; Cloud Run may send fewer requests to a CPU-saturated instance and scale out instead. Concurrency 1
-        hurts scaling (many cold starts on a spike). Interview use: this is a fixed concurrency limit per instance, so a slow
-        dependency with concurrency 80 makes each instance serve <code>80 / hold</code> req/s and pushes the autoscaler to add
-        instances that also call the slow dependency.
+        <em> maximum</em>; Cloud Run may route fewer requests to a CPU-saturated instance and scale out instead. Setting
+        concurrency to 1 hurts burst absorption because every concurrent request forces a cold start. <strong>Plain-English trap:</strong>{' '}
+        this is a static cap per container, so if a dependency slows down while concurrency is fixed at 80, each instance serves{' '}
+        <code>80 ÷ hold</code> req/s and tricks the autoscaler into spawning even more containers that pile onto the slow dependency.
       </>
     ),
   },
@@ -172,9 +360,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A per-function cap is the simplest bulkhead on AWS: it prevents one function from consuming the account’s concurrency
-        and protects a database from too many connections. Synchronous callers see throttling errors; asynchronous event
-        sources retry <em>(unverified details)</em>. Treat throttles as shed load and count them as bad in the SLI.
+        A per-function concurrency cap acts as the simplest bulkhead on AWS: it stops one noisy function from starving the rest
+        of the account’s concurrency pool and caps max simultaneous database connections. Synchronous callers immediately receive
+        throttling errors (429), whereas asynchronous event sources queue and retry automatically <em>(unverified details)</em>—which
+        can create hours-long stale backlogs if left unchecked. Always count throttles as bad in your edge SLI.
       </>
     ),
   },
@@ -193,11 +382,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <em>(verified Dec 2026)</em> gradient = <code>(minRTT + B) / sampleRTT</code> with <code>B = minRTT × buffer_pct</code>;{' '}
-        <code>limit_new = gradient × limit_old + headroom</code>, headroom = √limit. minRTT is measured periodically by pinning
-        concurrency to <code>min_concurrency</code> (3 by default) and also after 5 consecutive windows at the minimum limit; a
-        jitter percentage delays the window so hosts don’t measure together; expect 503s during the window and enable retries.
-        Same blind spot as the simulator: a slow upstream raises sampleRTT and cuts the limit.
+        <em>(verified Dec 2026)</em> computes <code>gradient = (minRTT + B) / sampleRTT</code> where <code>B = minRTT × buffer_pct</code>{' '}
+        gives a small jitter cushion, then sets <code>limit_new = gradient × limit_old + √limit</code>. In plain English: when
+        observed latency rises above baseline <code>minRTT</code>, <code>gradient &lt; 1</code> shrinks the concurrency cap; when
+        latency is healthy, <code>+√limit</code> probes slightly higher to discover extra capacity. Envoy periodically re-measures
+        baseline <code>minRTT</code> by pinning concurrency down to <code>min_concurrency</code> (default 3)—and also after 5
+        consecutive windows stuck at the minimum—so jitter that window across pods to avoid synchronized fleet-wide 503 blips.
+        Same blind spot as the simulator: a slow upstream raises <code>sampleRTT</code> and shrinks your cap, so pair it with timeouts and a breaker.
       </>
     ),
   },
@@ -217,11 +408,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Open-source Java library (Vegas, Gradient2, AIMD limiters). Netflix runs it as a servlet filter in the Play API, reading
-        criticality from headers and dividing requests into four priority buckets (critical, degraded, best-effort, bulk);
-        during an outage that caused a prefetch build-up, prefetch availability fell to ~20% while user-initiated availability
-        stayed above 99.4% <em>(verified via InfoQ, Nov 2024)</em>. Uber’s Cinnamon recommends it as a starting point and chose a
-        Vegas-style tuner after testing AIMD and gradient <em>(verified, Uber 2023)</em>.
+        Open-source Java library implementing Vegas, Gradient2, and AIMD adaptive limiters. Netflix runs it as a servlet filter
+        in the Play API, reading criticality headers and slicing capacity across four priority buckets (critical, degraded,
+        best-effort, bulk): during a real outage that triggered a prefetch surge, prefetch availability dropped to ~20% while
+        user-initiated playback stayed above 99.4% <em>(verified via InfoQ, Nov 2024)</em>. Uber’s Cinnamon team recommends it as
+        a starting point and built a Vegas-style auto-tuner after finding vanilla Vegas drifts upward during long overloads
+        without periodic reference-latency resets <em>(verified, Uber 2023)</em>.
       </>
     ),
   },
@@ -240,12 +432,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <em>(verified Dec 2026)</em> rules trip on a number or percentage of failures within an interval for chosen status-code
-        ranges; while tripped APIM returns <strong>503</strong> to clients for the trip duration, optionally honouring{' '}
-        <code>Retry-After</code>. Gateway instances do <strong>not</strong> synchronize breaker state, so tripping is
-        approximate; only one rule per backend; not supported in the Consumption tier. Load-balanced pools (≤ 30 backends) use
-        lower-priority groups only when higher ones are tripped. It sits beside APIM’s concurrency and rate-limit policies (rate
-        limiting is M24).
+        <em>(verified Dec 2026)</em> trips when failures for chosen HTTP status ranges cross a count or percentage threshold in an
+        interval; while open, APIM short-circuits clients with <strong>503</strong> for the trip duration and can optionally honour
+        upstream <code>Retry-After</code> headers (watch out on Azure OpenAI, where a 429 can return a very long <code>Retry-After</code>).
+        Because gateway nodes do <strong>not</strong> share breaker state, tripping is approximate across instances; only one rule
+        per backend is allowed, and Consumption tier is unsupported. Load-balanced pools (≤ 30 backends) automatically fail over
+        to lower-priority groups when higher ones trip. Sits beside APIM’s rate-limit policies (rate limiting is M24).
       </>
     ),
   },
@@ -264,10 +456,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Envoy’s “circuit breakers” are per-cluster caps on connections, pending requests, active requests and concurrent retries{' '}
-        <em>(unverified defaults of 1,024 and 3)</em>: a bulkhead, not a state machine. Outlier detection ejects individual hosts
-        after consecutive 5xx or gateway failures <em>(unverified)</em>. Set <code>max_pending_requests</code> low enough that
-        queue time stays below the caller’s deadline.
+        Naming gotcha: Envoy’s “circuit breakers” are actually per-upstream-cluster concurrency caps on connections, pending
+        requests, active requests, and concurrent retries <em>(unverified defaults of 1,024 and 3)</em>—in other words, a
+        bulkhead rather than Nygard’s closed/open/half-open state machine. Separate <strong>outlier detection</strong> ejects
+        individual unhealthy backend hosts after consecutive 5xx or gateway errors <em>(unverified)</em>. Always lower{' '}
+        <code>max_pending_requests</code> so queue drain time stays shorter than the caller’s deadline.
       </>
     ),
   },
@@ -286,9 +479,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Java library with a count- or time-based sliding-window breaker that can also open on a <strong>slow-call rate</strong>,
-        which solves this chapter’s “breaker that never trips” preset without a short timeout; semaphore and thread-pool
-        bulkheads; TimeLimiter for futures <em>(unverified configuration names)</em>.
+        Lightweight Java resilience library providing a sliding-window circuit breaker that can trip on <strong>slow-call rate</strong>{' '}
+        as well as error rate—directly fixing this chapter’s “breaker that never trips” failure mode when a dependency hangs
+        instead of returning 5xx. Also includes semaphore bulkheads (cheap, runs on caller thread) vs. thread-pool bulkheads
+        (stronger isolation and timeouts, at the cost of extra threads) plus TimeLimiter for async futures{' '}
+        <em>(unverified configuration names)</em>.
       </>
     ),
   },
@@ -307,9 +502,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        AWS’s managed Envoy for ECS gives per-service timeouts and outlier detection without running a mesh control plane{' '}
-        <em>(unverified feature set)</em>. App Mesh has an announced end of support <em>(unverified date)</em>: check before
-        recommending.
+        AWS’s managed Envoy sidecar for ECS provides per-service timeouts and outlier detection without operating your own service
+        mesh control plane <em>(unverified feature set)</em>. Note that AWS App Mesh has an announced end of support{' '}
+        <em>(unverified date)</em>, so verify the active managed-proxy option before committing a design to it.
       </>
     ),
   },
@@ -329,9 +524,10 @@ export const options: TradeoffOption[] = [
     notes: (
       <>
         <em>(verified via AWS docs search, Dec 2026; procedure page not read in full)</em> Application Signals computes burn
-        rates per configured look-back window, burn rate = error rate over the window ÷ (100% − attainment goal), and supports
-        alarms on them; burn-rate support for performance goals launched November 2024. AWS’s own guidance for Amazon Search adds
-        a low-traffic guard and composite alarms <em>(secondary)</em>.
+        rates over configurable look-back windows using <code>burn rate = window error rate ÷ (100% − SLO goal)</code> and
+        supports native alarms on them (performance-goal burn rates launched November 2024). To replicate SRE Workbook multi-window
+        alerting, combine long and short burn-rate alarms into a composite alarm and add a low-traffic guard so quiet overnight
+        traffic doesn’t false-page <em>(secondary: AWS Ops blog)</em>.
       </>
     ),
   },
@@ -350,9 +546,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Service-level objectives on request-based or windows-based SLIs; alerting policies can use burn-rate conditions over a
-        look-back window <em>(unverified)</em>. Measure at the external HTTP(S) load balancer so fast rejects and timeouts count
-        as bad.
+        Native request-based (good requests ÷ total requests) or window-based (good minutes ÷ total minutes) SLOs with burn-rate
+        alert policies over a look-back window <em>(unverified)</em>. Always attach the SLI at the external HTTP(S) load balancer
+        rather than inside app pods so edge timeouts (504) and fast load-shedding rejections (503) are counted as bad.
       </>
     ),
   },
@@ -371,8 +567,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        OSS generators that turn an SLO definition into the SRE Workbook’s multi-window, multi-burn-rate rules (1 h/5 m at
-        14.4×, 6 h/30 m at 6×, 3 d/6 h at 1×) plus recording rules{' '}
+        Open-source spec generators that compile a short YAML SLO definition into the full set of Google SRE Workbook multi-window,
+        multi-burn-rate Prometheus alerts (14.4× over 1 h & 5 m, 6× over 6 h & 30 m, 1× over 3 d & 6 h) plus pre-aggregated
+        recording rules so 6-hour and 3-day range queries don’t crush Prometheus{' '}
         <em>(unverified tool details; the windows are verified from the Workbook)</em>.
       </>
     ),
@@ -392,10 +589,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <em>(verified Dec 2026)</em> default sampling records the <strong>first request each second and 5% of additional
-        requests</strong>; the decision travels in the <code>X-Amzn-Trace-Id</code> header (<code>Sampled=1</code>). X-Ray
-        classifies 4xx as Error, 5xx as Fault and 429 as Throttle, which maps directly to RED’s Errors. Being a head decision, it
-        keeps ~5% of the incident’s failing requests.
+        <em>(verified Dec 2026)</em> default sampling uses a per-host reservoir of <strong>1 request/second plus 5% of additional
+        requests</strong>, propagating the decision via <code>X-Amzn-Trace-Id</code> (<code>Sampled=1</code>). X-Ray cleanly
+        buckets 4xx as Error, 5xx as Fault, and 429 as Throttle (mapping neatly to RED’s Errors). Because the keep/drop coin flip
+        happens at request entry before latency or status is known, it throws away ~95% of failing incident traces.
       </>
     ),
   },
@@ -414,9 +611,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        SDK adaptive sampling targets a telemetry rate and lowers the sampling percentage when volume rises{' '}
-        <em>(unverified)</em>: an incident (more requests, more errors) is sampled harder. Use fixed-rate sampling or exclude
-        failures from sampling for incident forensics.
+        SDK adaptive sampling aims for a fixed telemetry items/second ceiling and automatically lowers the sampling percentage
+        whenever traffic surges <em>(unverified)</em>. The irony: during a retry storm or incident—when volume spikes and you need
+        visibility most—it samples more aggressively. Override it with fixed-rate sampling or explicitly exclude exceptions/5xx
+        from sampling so incident forensics survive.
       </>
     ),
   },
@@ -435,12 +633,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <em>(verified Dec 2026)</em> <code>decision_wait</code> default <strong>30 s</strong>, <code>num_traces</code> default{' '}
-        <strong>50,000</strong>; policies include <code>latency</code>, <code>status_code</code>, <code>probabilistic</code>,{' '}
-        <code>rate_limiting</code>, <code>span_count</code>, <code>ottl_condition</code>, <code>composite</code>;{' '}
-        <strong>all spans of a trace must reach the same collector instance</strong>, so deploy a front tier with the
-        load-balancing exporter routing by trace id and a back tier running the processor. Memory grows with{' '}
-        <code>num_traces</code> and <code>decision_wait</code>; stability is beta for traces.
+        <em>(verified Dec 2026)</em> holds spans in memory for <code>decision_wait</code> (default <strong>30 s</strong>, up to{' '}
+        <code>num_traces</code> = <strong>50,000</strong> traces by default) before applying policies like <code>latency</code>,{' '}
+        <code>status_code</code>, <code>probabilistic</code>, <code>rate_limiting</code>, <code>span_count</code>,{' '}
+        <code>ottl_condition</code>, and <code>composite</code>. Because <strong>all spans of one trace must arrive at the same
+        collector</strong>, you must run a two-tier topology: a stateless front tier using the load-balancing exporter (hashing by{' '}
+        <code>trace_id</code>) feeding a stateful tail-sampling back tier. RAM scales with <code>decision_wait × traffic</code>;
+        stability is beta for traces.
       </>
     ),
   },
@@ -460,27 +659,27 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'The GPU’s concurrency limit is KV-cache memory',
-    text: 'An inference server’s batch slots (e.g. max concurrent sequences) are the worker pool; prompt length is the hold time. A traffic mix that shifts to long-context requests is the “slow dependency” preset: capacity falls with no change in QPS. Admit by estimated tokens in flight, not request count (principle; no vendor figure).',
+    text: 'In LLM serving, the worker pool is the GPU’s KV-cache batch slots (max concurrent token sequences), and hold time is proportional to prompt + output length. A sudden shift toward long-context prompts acts just like a “slow dependency”: effective req/s capacity drops even when QPS is flat. Admit work by estimated tokens in flight, not raw request count (principle; no vendor figure).',
   },
   {
     concept: 'Goodput is the LLM serving metric',
-    text: 'Serving research and practice measure the share of requests meeting both time-to-first-token and time-per-output-token SLOs; a queue that grows past the TTFT SLO turns every request into waste exactly like the FIFO preset. Bound the queue by TTFT budget and drop or downgrade (smaller model, shorter max tokens) instead of queueing (unverified attribution; DistServe-style “goodput” framing).',
+    text: 'Modern inference systems measure goodput as the share of requests meeting both TTFT (time to first token—how long the user stares at a blank screen) and TPOT (time per output token—streaming speed). Letting a queue grow past the TTFT SLO turns every request into wasted GPU compute just like an unbounded FIFO queue. Bound queues by TTFT budget and shed or downgrade (smaller model, shorter max_tokens) instead of queueing (unverified attribution; DistServe-style “goodput” framing).',
   },
   {
     concept: 'Retries are expensive and agents amplify them',
-    text: 'Re-running a half-finished 2,000-token generation wastes all tokens produced so far; an agent loop that retries every tool call on 429 multiplies offered load by the loop depth. Use a retry budget per agent run, honour Retry-After (Azure OpenAI 429s can carry very long ones; APIM’s breaker can honour them; verified), and make generations resumable.',
+    text: 'Retrying a half-finished 2,000-token generation throws away all compute already spent; an autonomous agent loop that retries every tool call on HTTP 429 multiplies offered load by the loop depth. Enforce a per-agent-run retry budget, honour upstream Retry-After headers (Azure OpenAI 429s can carry very long ones; APIM’s breaker can honour them; verified), and checkpoint long generations so they can resume.',
   },
   {
     concept: 'Criticality maps to product tiers',
-    text: 'Interactive chat is critical, background summarisation and evals are bulk, embeddings for indexing are best-effort: shed bulk first and keep a reserved slot share for interactive traffic, the same four-bucket scheme Netflix uses (verified for Netflix; mapping is a recommendation).',
+    text: 'Interactive user chat is P0 critical, background document summarisation and offline evals are P3 bulk, and indexing embeddings are P2 best-effort. Shed bulk first and reserve a guaranteed slot floor for interactive traffic—the exact same four-bucket scheme Netflix runs in production (verified for Netflix; mapping is a recommendation).',
   },
   {
     concept: 'Adaptive limits misread model latency',
-    text: 'Output length dominates latency, so a gradient limiter keyed on request latency cuts concurrency when users ask for longer answers. Normalise by tokens (latency per output token) before feeding a limiter.',
+    text: 'Total LLM latency scales directly with how many tokens the model generates, so a naive gradient limiter keyed on raw request latency misreads a legitimate 1,500-token essay as overload and slashes concurrency. Normalise latency by output tokens (ms per output token) or track prefill queue wait before feeding an adaptive limiter.',
   },
   {
     concept: 'SLOs and tail sampling for AI',
-    text: 'Page on TTFT and error-budget burn at the gateway, not on GPU utilisation (a GPU at 100% can be healthy). Tail-sample traces that are slow, failed, hit a safety filter or exceed a token-cost threshold; head sampling at 1% almost never keeps the 30-second agent run that went wrong.',
+    text: 'Page on TTFT and error-budget burn at the API gateway, never on GPU utilisation (a healthy batched GPU runs near 100% utilisation by design). Tail-sample traces that are slow, error out, trip a safety filter, or exceed a token-cost threshold; 1% head sampling almost never captures the 30-second runaway agent loop you need to debug.',
   },
 ];
 
@@ -571,20 +770,25 @@ export const flaws: DesignFlaw[] = [
     category: 'Timeouts & deadlines',
     comment: (
       <>
-        The load balancer gives up at 3 s, but a worker waiting on tax can wait 30 s. When tax slows to 2 s, each checkout
-        request holds a thread for 2 s instead of ~100 ms: 400 threads serve ~200 req/s against 3,000 offered, and everything
-        after the first 3 s of queueing is work for a client that has already received a 504. A 30-second timeout also means tax
-        never <em>fails</em>, so no breaker or fallback can engage. This is exactly how last season’s two incidents went from
-        “tax is slow” to “checkout is down”.
+        This is classic{' '}
+        <HintTerm hint="When a downstream RPC timeout is longer than the upstream caller's deadline, workers stay blocked producing responses the caller already timed out on.">
+          timeout inversion
+        </HintTerm>
+        : the edge load balancer gives up at 3 s and sends the browser a 504, yet a checkout worker waiting on tax can stay
+        parked for 30 s. By Little’s law, if tax slows to 2 s, each request holds a worker for ~2 s instead of ~100 ms—so 400
+        threads drop from 4,000 req/s down to ~200 req/s against 3,000 offered. Everything after 3 s is pure wasted work for an
+        abandoned client. Worse, because tax responds in 2–10 s instead of hitting the 30 s timeout, tax never counts as{' '}
+        <em>failed</em>, so no circuit breaker or fallback ever engages. This is exactly how last season’s two incidents turned
+        “tax is slow” into “checkout is down”.
       </>
     ),
     fix: (
       <>
-        Every outbound call gets a timeout derived from the remaining deadline (edge deadline 3 s → propagate a{' '}
-        <code>deadline</code> header; per-call timeout = min(remaining − margin, p99.9 of the dependency × ~2), e.g. 300–800 ms
-        for tax). Check the deadline before starting work and before each call; abandon work whose deadline has passed. Pair with
-        a breaker (failure and slow-call rate) and an explicit fallback per dependency (estimated tax for display, never for
-        capture).
+        Propagate the remaining edge deadline (starting at 3 s) in a request header (remaining duration, not wall-clock time to
+        avoid clock skew) and derive every outbound timeout as{' '}
+        <code>min(remaining − margin, 2 × dependency p99.9)</code>—for example 300–800 ms for tax. Check the deadline on dequeue
+        and before each RPC, abandoning expired work immediately. Pair with a circuit breaker (tripping on both error rate and
+        slow-call rate) and explicit fallbacks (e.g. estimated tax for cart display, never for final payment capture).
       </>
     ),
   },
@@ -595,19 +799,23 @@ export const flaws: DesignFlaw[] = [
     category: 'Overload / metastability',
     comment: (
       <>
-        Little’s law: with 400 workers at 100 ms the pool serves 4,000/s; at 4,500/s forecast peak, or any capacity dip, the
-        queue grows by hundreds per second and a FIFO queue serves the oldest requests first. Once queue time passes 3 s every
-        completion is wasted, clients retry (even with a budget, users press the button again), and the queue never drains: a
-        metastable failure that outlives its trigger, and an OOM if it lasts. “Never reject” guarantees that during overload
-        nobody succeeds.
+        By Little’s law, 400 workers at 100 ms serve 4,000 req/s—already below the 4,500 req/s forecast peak, and any small
+        dependency hiccup creates a huge deficit. An unbounded FIFO queue always hands workers the <em>oldest</em> request first.
+        Once queue wait crosses 3 s, every completion is wasted on a client that already timed out, users and clients keep
+        retrying, and the backlog traps the fleet in a{' '}
+        <HintTerm hint="A self-sustaining broken equilibrium where internal loops (retries, stale queues, or unrefilled caches) keep the service down even after the original trigger ends.">
+          metastable failure
+        </HintTerm>{' '}
+        that outlives the trigger—and eventually OOMs the process. “Never reject” guarantees that during overload, nobody succeeds.
       </>
     ),
     fix: (
       <>
-        Bound in-flight work: a concurrency limit (adaptive, e.g. Vegas/gradient with a floor) with a small queue whose drain
-        time is below the deadline (<code>queue ≤ capacity × (deadline − service time)</code>), CoDel-style drops once a queue
-        has been standing, adaptive LIFO so the freshest requests are served, and fast 503 + <code>Retry-After</code> for the
-        rest. Success criterion in the load test: goodput stays flat at 2× the knee instead of collapsing.
+        Bound in-flight work with an adaptive concurrency limit (e.g. Vegas or Envoy gradient with a floor equal to CPU cores)
+        and a tiny queue whose drain time stays under the deadline (<code>queue ≤ capacity × (deadline − service time)</code>).
+        Add CoDel-style drops when a queue stands too long, switch to adaptive LIFO so the newest (still-waiting) callers get
+        served, and return fast 503 + <code>Retry-After</code> for excess load. Require the load test to prove goodput stays flat
+        at 2× the knee rather than collapsing.
       </>
     ),
   },
@@ -618,18 +826,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Bulkheads / criticality',
     comment: (
       <>
-        Recommendations is decorative; payments and tax are the purchase. In one shared pool, the least important dependency
-        decides the capacity of the most important path: a 5 s recommendations brownout consumes all 400 threads and checkout
-        fails even though payments is healthy. There is also no notion of request criticality, so when we must shed we will shed
-        purchases and page views alike.
+        Recommendations is decorative, whereas payments and tax complete the sale. Putting all three on one shared 400-thread
+        pool means the least important dependency dictates the availability of the most important path: a 5 s recommendations
+        brownout consumes all 400 threads and kills checkout even while payments is 100% healthy. Without request criticality
+        tags, any shedding also drops paying checkouts and background prefetches indiscriminately.
       </>
     ),
     fix: (
       <>
-        Bulkheads per dependency (separate pools or semaphores sized by Little’s law for each: e.g. payments 150, tax 100,
-        recommendations 30), recommendations behind a short timeout with the static fallback already in the RFC. Tag requests
-        with criticality at the edge (checkout submit = critical, recommendations/prefetch = best-effort), propagate it, and shed
-        lowest first (Netflix’s four buckets).
+        Isolate each dependency behind its own bulkhead (separate thread pools or semaphores sized by Little’s law—for example
+        payments 150, tax 100, recommendations 30) and put recommendations behind a short timeout (e.g. 200 ms) falling back to
+        the static bestseller list already described in the RFC. Tag requests with criticality at the edge (checkout submit = P0
+        critical, recommendations/prefetch = P2/P3 best-effort/bulk), propagate the header downstream, and shed the lowest
+        buckets first (Netflix’s four-tier model).
       </>
     ),
   },
@@ -640,18 +849,23 @@ export const flaws: DesignFlaw[] = [
     category: 'Alerting',
     comment: (
       <>
-        In both past incidents CPU went <em>down</em>: threads were blocked on IO. A CPU page would not have fired, and CPU
-        autoscaling would not have scaled. The 1%-over-one-minute rule fires on a 60-second blip that used 0.02% of a 99.9%
-        monthly budget, and never fires on a steady 0.5% error rate that burns the whole budget in 6 days. Errors measured at the
-        service also miss requests the load balancer timed out.
+        During both past slow-dependency incidents, CPU actually went <em>down</em> because worker threads were blocked waiting on
+        network I/O—so an 80% CPU page never fired and CPU autoscaling never added pods. Meanwhile, a raw “1% errors over 1 minute”
+        rule wakes on-call for a 60-second blip that consumed only 0.02% of a 99.9% monthly error budget, yet stays completely
+        silent on a steady 0.5% error leak that exhausts the entire monthly budget in 6 days. Measuring errors inside the service
+        also misses requests the edge load balancer timed out (504).
       </>
     ),
     fix: (
       <>
-        Define the SLI at the edge (good = 2xx within 1 s / all valid requests, 504s and 503s are bad), SLO 99.9%, and page on
-        multi-window burn rates: 14.4× over 1 h and 5 min, 6× over 6 h and 30 min; ticket on 1× over 3 days and 6 h; add a
-        minimum-request guard for low traffic. Keep CPU, pool saturation and queue length on USE dashboards for diagnosis, not
-        paging.
+        Define the SLI at the edge load balancer (good = 2xx within 1 s ÷ all valid requests, counting 504 timeouts and 503 fast
+        rejects as bad) against a 99.9% SLO, and page strictly on multi-window{' '}
+        <HintTerm hint="How fast errors consume the monthly error budget relative to a 30-day pace: burn = error rate ÷ (1 − SLO). 14.4× uses 2% of the month in 1 hour.">
+          burn rates
+        </HintTerm>
+        : 14.4× over 1 h and 5 min (2% of monthly budget), 6× over 6 h and 30 min (5%); open a ticket at 1× over 3 days and 6 h;
+        add a minimum-request guard for quiet hours. Move CPU, pool occupancy, and queue depth to USE dashboards linked from the
+        page for diagnosis.
       </>
     ),
   },
@@ -721,28 +935,33 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Name it',
         midLevel: '“Wait for the cache to warm.”',
-        signal: 'Metastable failure: trigger (cache flush) is gone; sustaining effect is that timed-out queries can’t refill the cache, plus retries.',
+        signal:
+          'Identify a metastable failure: the trigger (cache flush) is over, but the sustaining loop—queries timing out before they can refill the cache, compounded by retries—keeps the DB pinned at 100%.',
         redFlag: '“Restart the database” or “roll back the rollout” as the whole plan.',
       },
       {
         criterion: 'Cut load first',
-        signal: 'Throttle admission at the edge (boot/session endpoints first, protect already-active users), shed non-critical traffic, cap client retries, so the DB drops below saturation and queries complete.',
+        signal:
+          'Actively drop offered load below DB capacity: throttle heavy boot/session endpoints at the edge (protecting already-active users), shed non-critical features, and cap client retries so DB queries start finishing in time.',
       },
       {
         criterion: 'Let the sustaining loop reverse',
-        signal: 'Completed queries refill the cache; watch hit ratio, then raise the throttle in small steps (Slack’s first raise overshot).',
+        signal:
+          'Once queries succeed, they repopulate the cache and hit rate climbs back toward 92%; only then raise the edge throttle in small increments (Slack’s first big raise overshot right back into collapse).',
       },
       {
         criterion: 'Fix the amplifier',
-        signal: 'The scatter query / per-miss fan-out; read replicas for immutable data; request coalescing on miss (M03) as a one-liner.',
+        signal:
+          'Eliminate the scatter-gather query / per-miss DB fan-out, route immutable miss reads to replicas, and note request coalescing on cache miss (M03) as a one-liner.',
       },
       {
         criterion: 'Prevent',
-        signal: 'Rollouts paced on hit-rate SLOs and off-peak; concurrency limits + CoDel so goodput stays flat; deadline propagation so stale work is dropped; game-day a cache flush at peak load.',
+        signal:
+          'Pace cache rollouts off-peak with automated hit-rate SLO gates; add adaptive concurrency limits + CoDel/LIFO so goodput stays flat; propagate deadlines to drop expired work; run a peak-load cache-flush game day.',
       },
     ],
     modelAnswer:
-      'Declare the incident metastable; enable an edge concurrency limit on boot at ~30% of normal and LIFO/CoDel at the API; disable optional features hitting the DB; confirm DB CPU < 70% and query success rising; watch hit rate recover over minutes; raise the limit 10% per few minutes while watching DB latency; afterwards: fix the scatter query, add per-endpoint adaptive limits with criticality, make the rollout tool watch cache hit rate, and add a burn-rate page that would have fired within 2 minutes.',
+      'Call out a metastable failure—the rollout trigger is gone, but timed-out queries cannot refill the cache and retries keep the DB saturated. Immediately cut offered load at the edge (throttle boot/session endpoints to ~30% of normal while protecting active sessions), enable CoDel/LIFO at the API, and shed optional DB-hitting features. Confirm DB CPU drops below 70% and query completions succeed so the cache refills; watch hit rate climb over several minutes, then raise the edge cap by ~10% every few minutes while watching DB latency (avoiding an overshoot). Afterward, remove the scatter query amplifier, add criticality-aware adaptive concurrency limits, gate cache rollouts on hit-rate SLOs, and configure a 14.4× (1 h/5 m) burn-rate page that fires within ~2 minutes.',
   },
   {
     id: 'mastery-23-overload-control-overload-protection-design',
@@ -756,29 +975,40 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Timeouts & deadlines',
         midLevel: '“Set all timeouts to 5 s.”',
-        signal: 'Edge deadline propagated; per-call timeouts from remaining budget; check deadline before work.',
+        signal:
+          'Propagate remaining edge deadline across hops; derive every downstream call timeout strictly below remaining budget (preventing timeout inversion); drop expired requests before starting work.',
       },
       {
         criterion: 'Admission',
-        signal: 'Adaptive concurrency limit per service (gradient/Vegas) with a floor, small bounded queue, fast 503 + Retry-After; CoDel/LIFO where queues exist.',
+        signal:
+          'Default Envoy adaptive concurrency limit (gradient/Vegas) with a concurrency floor (e.g. CPU cores), small bounded queue sized to capacity × (deadline − service time), fast 503 + Retry-After, and CoDel/LIFO where queues exist.',
       },
       {
         criterion: 'Criticality',
-        signal: 'Request criticality header set at the edge, propagated, shed lowest first; reserve capacity for critical.',
+        signal:
+          'Assign request criticality (4 buckets: critical / degraded / best-effort / bulk) at the edge, propagate the header across hops, shed lowest buckets first, and reserve capacity for P0 traffic.',
       },
       {
         criterion: 'Isolation',
-        signal: 'Bulkheads per dependency (Envoy per-cluster caps), breakers on error and slow-call rate with fallbacks owned by the service.',
+        signal:
+          'Per-dependency bulkheads (Envoy per-cluster connection/pending caps) plus circuit breakers that trip on both error rate and slow-call rate, paired with service-owned fallbacks.',
       },
-      { criterion: 'Retries', signal: 'Retry budgets in the mesh, retries only at one layer (reference B2).' },
+      {
+        criterion: 'Retries',
+        signal: 'Enforce a mesh-level retry budget (e.g. 10% of first attempts) and retry at only one layer (backoff/jitter details owned by B2).',
+      },
       {
         criterion: 'Verification',
-        signal: 'Load tests past the knee checking goodput stays flat; chaos test of a slow dependency; per-service SLO + burn-rate alerts.',
+        signal:
+          'Load-test past the queueing knee to verify goodput stays flat instead of collapsing; run slow-dependency chaos tests; auto-generate LB-level SLO burn-rate alerts.',
       },
-      { criterion: 'Owners decide', signal: 'Fallback semantics, criticality mapping, SLO targets.' },
+      {
+        criterion: 'Owners decide',
+        signal: 'Domain fallback semantics (e.g. stale cache vs. error), endpoint criticality mapping, and SLO targets.',
+      },
     ],
     modelAnswer:
-      'Envoy adaptive concurrency on inbound with min limit = cores; per-upstream max pending requests sized to rate × (deadline − service time); deadline header from the edge; criticality header with four buckets; retry budget 10% in the mesh and no app-level retries; breaker templates in the client library with slow-call thresholds; SLO + burn-rate alerts generated from a per-service SLO file; quarterly game-day injecting latency into a random dependency.',
+      'Standardize platform defaults in Envoy and shared client libraries: inbound Envoy adaptive concurrency with a floor equal to pod CPU cores; per-upstream bulkheads with max_pending_requests sized to rate × (deadline − service time); edge deadline propagation with per-call timeouts strictly below remaining budget; four-bucket criticality headers propagated end to end; a 10% mesh retry budget with app-level retries disabled; circuit breakers configured with both failure-rate and slow-call-rate thresholds; and auto-generated multi-window SLO burn-rate alerts from each service’s SLO manifest, validated by quarterly slow-dependency game days. Service owners remain responsible for choosing endpoint criticality tiers, domain-safe fallback behavior, and SLO targets.',
   },
   {
     id: 'mastery-23-overload-control-observability-for-saas',
@@ -792,22 +1022,33 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Symptoms vs causes',
         midLevel: '“Tune thresholds.”',
-        signal: 'Page only on customer-visible SLIs at the edge (availability, latency) per critical user journey; causes go to dashboards/tickets.',
+        signal:
+          'Page exclusively on customer-visible SLIs measured at the edge load balancer (availability + latency) across 3–5 critical user journeys; demote CPU/memory/queue causes to dashboards and tickets.',
         redFlag: '“Add more alerts.”',
       },
       {
         criterion: 'Burn rates',
-        signal: 'Multi-window multi-burn-rate (14.4× 1 h/5 m, 6× 6 h/30 m page; 1× 3 d ticket), low-traffic guard, error budget policy.',
+        signal:
+          'Replace raw 1% thresholds with multi-window multi-burn-rate rules (14.4× 1 h/5 m and 6× 6 h/30 m page; 1× 3 d/6 h ticket), add a low-traffic guard, and attach an error-budget policy.',
       },
-      { criterion: 'Diagnosis', signal: 'RED per service, USE per resource pool (threads, connections, queues) on dashboards linked from the page.' },
+      {
+        criterion: 'Diagnosis',
+        signal:
+          'Link every page straight to RED dashboards per service and USE dashboards per resource pool (worker threads, DB connections, queue depth) so on-call immediately sees why the SLI burned.',
+      },
       {
         criterion: 'Tracing',
-        signal: 'Tail sampling (errors + slow + small random share) via an OTel collector tier routed by trace id; head sampling misses the incident.',
+        signal:
+          'Adopt OTel tail sampling (keep 100% of errors and slow traces + 1% baseline) via a trace-id-routed collector tier so incident traces are never discarded by 1% head sampling.',
       },
-      { criterion: 'Cost', signal: 'Sampling and cardinality budgets; measure page volume and MTTD before/after.' },
+      {
+        criterion: 'Cost',
+        signal:
+          'Stay on budget with trace retention/collector memory caps and metric cardinality discipline; track weekly page volume and mean time to detect (MTTD) before vs. after.',
+      },
     ],
     modelAnswer:
-      '3–5 SLOs on critical journeys (login, dashboard load, API write), SLIs from LB logs; burn-rate pages only; everything else becomes tickets or dashboard panels; OTel SDKs with tail sampling at the collector (keep all errors and > 1 s, 1% of the rest); expected pages drop to a handful a month, and an outage like the last one pages within ~5 minutes.',
+      'Delete or demote the 300 cause-based pages and define 3–5 user-journey SLOs (login, dashboard load, API writes) with SLIs computed from load-balancer logs so 504 timeouts and 503 rejects count as bad. Wire multi-window burn-rate alerts (14.4× over 1 h/5 m and 6× over 6 h/30 m to page; 1× over 3 d/6 h to ticket) with a minimum-request guard for quiet hours, linking directly to service RED and pool-level USE dashboards. For debugging on a small budget, instrument OpenTelemetry and run a lightweight two-tier OTel Collector with tail sampling (keep all errors and >1 s requests plus 1% healthy traces, bounded by num_traces and decision_wait). Pages drop from ~25/week to a handful per month while real slow-dependency outages page within ~5 minutes.',
   },
 ];
 

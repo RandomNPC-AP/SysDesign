@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import type {
   DefendExercise,
   DesignDoc,
@@ -7,6 +8,360 @@ import type {
   TradeoffCriterion,
   TradeoffOption,
 } from '@/components/lab';
+
+// ===========================================================================
+// §0 Why this exists, Follow one booking, and Mechanics guide
+
+export interface WhyColumn {
+  heading: string;
+  tone: 'wall' | 'fix' | 'skip';
+  body: string;
+}
+
+export const whyThisExists: WhyColumn[] = [
+  {
+    heading: 'The wall',
+    tone: 'wall',
+    body: 'When 100,000 buyers hit 5,000 seats at on-sale time, standard web patterns break together: best-available queries pile into a head-row lock convoy (~20 holds/s), Redis lease locks expire mid-stall and allow double sales, timed-out clients retry into ghost duplicate holds, and abandoned carts strand inventory until cron wakes up.',
+  },
+  {
+    heading: 'The fix',
+    tone: 'fix',
+    body: 'Split the system into three layers: enforce one-buyer-per-unit inside the database (unique, conditional UPDATE, or EXCLUDE constraints), manage short TTL holds with lazy expiry (hold_expires_at < now()) plus API idempotency keys, and place an edge virtual waiting room in front sized to DB write capacity.',
+  },
+  {
+    heading: 'When not to use it',
+    tone: 'skip',
+    body: 'Skip waiting rooms, single-writer queues, and external lock clusters for low-contention bookings like local fitness classes, appointments, or internal meeting rooms. A single Postgres unique constraint, conditional update, and SKIP LOCKED handle hundreds of bookings/s safely.',
+  },
+];
+
+export interface BookingStep {
+  step: string;
+  title: string;
+  detail: ReactNode;
+}
+
+export const bookingFlowSteps: BookingStep[] = [
+  {
+    step: '01',
+    title: 'Reserve + idem key',
+    detail: (
+      <>
+        <code className="font-mono text-zinc-200">user_42</code> sends{' '}
+        <code className="font-mono text-zinc-200">POST /reserve</code> for{' '}
+        <code className="font-mono text-zinc-200">seat_A12</code> with{' '}
+        <code className="font-mono text-sky-300">idem_key=r88</code>. A 3 s timeout retry replays the same hold instead
+        of grabbing a second seat.
+      </>
+    ),
+  },
+  {
+    step: '02',
+    title: 'Waiting-room gate',
+    detail: (
+      <>
+        The edge waiting room verifies <code className="font-mono text-zinc-200">user_42</code>’s signed arrival token
+        and admits them inside release rate{' '}
+        <code className="font-mono text-zinc-200">W = u·C / attempts</code> so Postgres stays below saturation.
+      </>
+    ),
+  },
+  {
+    step: '03',
+    title: 'Atomic DB hold',
+    detail: (
+      <>
+        One conditional{' '}
+        <code className="font-mono text-emerald-300">
+          UPDATE … WHERE id=&apos;seat_A12&apos; AND (status=&apos;open&apos; OR hold_expires_at &lt; now())
+        </code>{' '}
+        claims the hold and records <code className="font-mono text-zinc-200">(user_42, r88)</code>. Zero rows = taken.
+      </>
+    ),
+  },
+  {
+    step: '04',
+    title: 'Confirm or lazy expiry',
+    detail: (
+      <>
+        Payment flips <code className="font-mono text-zinc-200">seat_A12</code> to{' '}
+        <code className="font-mono text-emerald-300">BOOKED</code>. If{' '}
+        <code className="font-mono text-zinc-200">user_42</code> abandons checkout after 10 min,{' '}
+        <code className="font-mono text-zinc-200">hold_expires_at &lt; now()</code> lets the next buyer claim it
+        immediately—no waiting for cron.
+      </>
+    ),
+  },
+];
+
+export type MechanicCategory = 'DB guards' | 'Holds & retries' | 'Admission & channels';
+
+export interface MechanicCard {
+  id: string;
+  title: string;
+  category: MechanicCategory;
+  summary: string;
+  definition: ReactNode;
+  howItWorks: ReactNode;
+  catchAtScale: ReactNode;
+}
+
+export const mechanics: MechanicCard[] = [
+  {
+    id: 'db-guards',
+    title: 'DB-enforced guards: unique, conditional UPDATE & EXCLUDE USING GIST',
+    category: 'DB guards',
+    summary: 'Make the database row or index reject the second buyer so no app bug or race can double-sell.',
+    definition: (
+      <>
+        A database-enforced guard moves the &ldquo;only one buyer owns this unit&rdquo; rule into the storage engine
+        itself via a unique index, a single conditional <code className="font-mono text-zinc-200">UPDATE</code>, or a
+        PostgreSQL range exclusion constraint. Because the database serializes conflicting writes to the same key or
+        range, it closes the check-then-insert phantom race (applied from M09) regardless of app retries or crashes.
+      </>
+    ),
+    howItWorks: (
+      <>
+        Two buyers click <code className="font-mono text-zinc-200">seat_A12</code> in the same millisecond. With a
+        conditional update—
+        <code className="font-mono text-zinc-200">
+          UPDATE seats SET status=&apos;held&apos;, hold_expires_at=now()+&apos;10m&apos; WHERE id=&apos;seat_A12&apos;
+          AND (status=&apos;open&apos; OR hold_expires_at &lt; now()) RETURNING id
+        </code>
+        —Postgres locks the row, lets buyer 1 flip it (1 row returned), then re-evaluates the{' '}
+        <code className="font-mono text-zinc-200">WHERE</code> for buyer 2 and returns 0 rows (&ldquo;taken&rdquo;).
+        Confirmed orders also carry <code className="font-mono text-zinc-200">UNIQUE (event_id, seat_id)</code>. For
+        specific hotel rooms or time slots,{' '}
+        <code className="font-mono text-zinc-200">EXCLUDE USING GIST (room WITH =, during WITH &amp;&amp;)</code>{' '}
+        rejects <code className="font-mono text-zinc-200">room_104</code> booked for{' '}
+        <code className="font-mono text-zinc-200">[May 4, May 6)</code> when{' '}
+        <code className="font-mono text-zinc-200">[May 2, May 5)</code> already exists.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        A single hot row (one front-row seat or one room-type counter) still serializes concurrent writers at{' '}
+        <code className="font-mono text-zinc-200">1,000 / T</code> updates/s. Keep transactions short (no payment or HTTP
+        calls inside the DB transaction), and note that MySQL lacks <code className="font-mono text-zinc-200">EXCLUDE</code>{' '}
+        constraints so overlapping date ranges must be materialized as one row per room-night.
+      </>
+    ),
+  },
+  {
+    id: 'skip-locked',
+    title: 'Best-available: LIMIT 1 FOR UPDATE head-row convoy vs. SKIP LOCKED',
+    category: 'DB guards',
+    summary: 'Why naive best-available stalls at ~20 holds/s and how SKIP LOCKED lets buyers fan out across open rows.',
+    definition: (
+      <>
+        A <strong>head-row convoy</strong> happens when every &ldquo;best-available&rdquo; buyer asks for the exact same
+        top-ranked open row (<code className="font-mono text-zinc-200">ORDER BY rank LIMIT 1 FOR UPDATE</code>) and
+        queues behind one lock. <code className="font-mono text-zinc-200">FOR UPDATE SKIP LOCKED</code> tells Postgres to
+        skip any row already locked by an in-flight transaction and immediately lock the next open row instead.
+      </>
+    ),
+    howItWorks: (
+      <>
+        Suppose 500 buyers click &ldquo;Best available&rdquo; for <code className="font-mono text-zinc-200">rank 1..5000</code>{' '}
+        and each transaction takes <code className="font-mono text-zinc-200">T = 50 ms</code>. Without{' '}
+        <code className="font-mono text-zinc-200">SKIP LOCKED</code>, all 500 grab{' '}
+        <code className="font-mono text-zinc-200">rank=1</code>; 499 block, wake up after buyer 1 commits, re-check{' '}
+        <code className="font-mono text-zinc-200">status=&apos;open&apos;</code>, get 0 rows, and stampede{' '}
+        <code className="font-mono text-zinc-200">rank=2</code>—capping the whole venue at{' '}
+        <code className="font-mono text-zinc-200">1,000 / 50 ms = 20 holds/s</code>. With{' '}
+        <code className="font-mono text-zinc-200">SKIP LOCKED</code>, buyer 1 locks{' '}
+        <code className="font-mono text-zinc-200">rank=1</code>, buyer 2 skips it and locks{' '}
+        <code className="font-mono text-zinc-200">rank=2</code>, and buyer 3 locks{' '}
+        <code className="font-mono text-zinc-200">rank=3</code> in parallel—limited only by DB capacity{' '}
+        <code className="font-mono text-zinc-200">C</code>.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        <code className="font-mono text-zinc-200">SKIP LOCKED</code> relaxes strict global rank order (buyer 2 can get{' '}
+        <code className="font-mono text-zinc-200">rank=2</code> if buyer 1 rolls back{' '}
+        <code className="font-mono text-zinc-200">rank=1</code>) and does not eliminate MVCC scan overhead if thousands
+        of expired or held rows accumulate at the front of the index without cleanup.
+      </>
+    ),
+  },
+  {
+    id: 'redis-lease',
+    title: 'Advisory Redis SET NX lease overruns vs. database truth',
+    category: 'DB guards',
+    summary: 'Time-based cache locks expire while a stalled worker still thinks it owns the seat.',
+    definition: (
+      <>
+        A Redis <code className="font-mono text-zinc-200">SET seat:A12 hold_1 NX PX 5000</code> key is an{' '}
+        <strong>advisory lease</strong>: Redis deletes the lock when the clock hits 5 seconds, not when the worker
+        finishes. Because the database has no idea whether the worker&apos;s lease is still valid, Redis alone cannot
+        guarantee mutual exclusion.
+      </>
+    ),
+    howItWorks: (
+      <>
+        Worker A acquires <code className="font-mono text-zinc-200">seat:A12</code> with a 5 s lease, then pauses for
+        8 s during a GC pause or slow payment call. At second 5, Redis expires the key; Worker B acquires{' '}
+        <code className="font-mono text-zinc-200">seat:A12</code> and inserts a booking. At second 8, Worker A wakes up
+        and inserts its own booking—producing a double sale unless Postgres enforces{' '}
+        <code className="font-mono text-zinc-200">UNIQUE (event_id, seat_id)</code>. An asynchronous Redis primary
+        failover can also drop a just-written lock before it reaches the replica.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Making an external lock safe for correctness requires storage-side fencing tokens (covered in M15). In a
+        single-region booking service, putting Redis in front of Postgres adds a network hop and a second failure domain
+        (Redis down = bookings fail) without replacing the DB constraint. Use Redis at most to shed duplicate clicks
+        early—never as the sole guard.
+      </>
+    ),
+  },
+  {
+    id: 'hold-lifecycle',
+    title: 'Hold lifecycle & dead holds: lazy expiry vs. cron vs. store TTL',
+    category: 'Holds & retries',
+    summary: 'Abandoned carts strand seats for TTL + expiry delay; lazy expiry sets expiry delay to zero.',
+    definition: (
+      <>
+        A <strong>hold</strong> reserves a seat while a buyer enters card details; a <strong>dead hold</strong> is a hold
+        whose buyer abandoned checkout. By Little&apos;s law, dead holds equal{' '}
+        <code className="font-mono text-zinc-200">hold rate × (1 − c) × (TTL + expiry delay)</code>, where{' '}
+        <code className="font-mono text-zinc-200">c</code> is checkout conversion. <strong>Lazy expiry</strong> treats
+        any row with <code className="font-mono text-zinc-200">hold_expires_at &lt; now()</code> as open right inside
+        the SQL query so expiry delay is 0.
+      </>
+    ),
+    howItWorks: (
+      <>
+        With <code className="font-mono text-zinc-200">TTL = 10 min</code> and{' '}
+        <code className="font-mono text-zinc-200">c = 60%</code> conversion, 40% of seats return after wave 1, 40% of
+        those after wave 2, and so on—taking{' '}
+        <code className="font-mono text-zinc-200">k = ln 100 / ln(1 / 0.4) ≈ 5</code> waves. Under lazy expiry, selling
+        99% takes <code className="font-mono text-zinc-200">≈ 5 × 10 min = 50 min</code>. If availability instead means
+        &ldquo;no row in holds&rdquo; and an hourly cron deletes expired rows (average +30 min delay), each wave takes
+        40 min and sell-99% stretches to <code className="font-mono text-zinc-200">≈ 3.3 hours</code> while fans see
+        false &ldquo;sold out&rdquo; screens. DynamoDB TTL is even slower: expired items are deleted &ldquo;typically
+        within a few days&rdquo; and still appear in reads until removed.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Lazy expiry makes seats claimable on the exact second they expire, but you still need a small-batch background
+        reaper (<code className="font-mono text-zinc-200">LIMIT 1000 FOR UPDATE SKIP LOCKED</code>) to prune old hold
+        rows so indexes stay compact—and seat-map reads must filter{' '}
+        <code className="font-mono text-zinc-200">hold_expires_at &gt; now()</code>.
+      </>
+    ),
+  },
+  {
+    id: 'idempotency-keys',
+    title: 'API idempotency keys against client-timeout ghost holds',
+    category: 'Holds & retries',
+    summary: 'Stop 3-second client timeout retries from allocating duplicate holds nobody pays for.',
+    definition: (
+      <>
+        An <strong>API idempotency key</strong> is a client-generated UUID tied to one user&apos;s booking intent (one
+        button press), stored in the same database transaction as the hold. If the client retries after a network drop or
+        timeout, the server recognizes the key and returns the original hold instead of reserving another seat. (PSP
+        charge idempotency is covered separately in M18.)
+      </>
+    ),
+    howItWorks: (
+      <>
+        At peak load, <code className="font-mono text-zinc-200">user_42</code> sends{' '}
+        <code className="font-mono text-zinc-200">POST /reserve</code> with{' '}
+        <code className="font-mono text-zinc-200">Idempotency-Key: r88</code>. Postgres commits{' '}
+        <code className="font-mono text-zinc-200">seat_A12</code> at 3.4 s, right after the mobile app timed out at
+        3.0 s. Without a key, the app&apos;s automatic retry claims a second seat (
+        <code className="font-mono text-zinc-200">seat_A13</code>) that <code className="font-mono text-zinc-200">user_42</code>{' '}
+        never pays for—a ghost hold that also bypasses per-buyer limits. With a unique index on{' '}
+        <code className="font-mono text-zinc-200">(buyer_id, idem_key)</code> committed alongside the hold, the retry
+        hits the existing key and returns <code className="font-mono text-zinc-200">seat_A12</code> cleanly.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Jittered backoff spreads retries out, but it does not make a non-idempotent{' '}
+        <code className="font-mono text-zinc-200">POST</code> safe. Return{' '}
+        <code className="font-mono text-zinc-200">409 Conflict</code> if a retry arrives while the first request is still
+        in flight or with different parameters, enforce per-buyer hold caps in the DB, and keep keys longer than the
+        hold TTL (24–72 h) before reaping.
+      </>
+    ),
+  },
+  {
+    id: 'waiting-room-math',
+    title: 'Virtual waiting-room release math & queued-past-inventory cutoff',
+    category: 'Admission & channels',
+    summary: 'Size admission from DB write capacity—not web pods—and stop queueing fans once supply is exhausted.',
+    definition: (
+      <>
+        A <strong>virtual waiting room</strong> is edge-level admission control that holds excess buyers in a FIFO queue
+        and releases them into the reserve flow at a controlled rate{' '}
+        <code className="font-mono text-zinc-200">W = u · C / attempts</code>, where{' '}
+        <code className="font-mono text-zinc-200">C</code> is DB reserve capacity,{' '}
+        <code className="font-mono text-zinc-200">u</code> is target utilization (e.g. 0.70), and{' '}
+        <code className="font-mono text-zinc-200">attempts</code> is average tries per buyer after &ldquo;seat taken&rdquo;
+        retries.
+      </>
+    ),
+    howItWorks: (
+      <>
+        Suppose a stadium has <code className="font-mono text-zinc-200">70,000</code> seats (2.5 seats/order, 60%
+        conversion), Postgres sustains <code className="font-mono text-zinc-200">C = 1,000 txn/s</code>, target{' '}
+        <code className="font-mono text-zinc-200">u = 0.70</code>, and each buyer averages{' '}
+        <code className="font-mono text-zinc-200">1.25</code> attempts. Release rate is{' '}
+        <code className="font-mono text-zinc-200">W = 0.70 × 1,000 / 1.25 = 560 buyers/s</code>. Inventory can only
+        absorb <code className="font-mono text-zinc-200">70,000 / 2.5 / 0.60 ≈ 46,667</code> holds total. If 2,000,000
+        fans join at open, <code className="font-mono text-zinc-200">~1.95M</code> are queued past inventory; without an
+        early cut-off, fan #1,000,000 waits 30 minutes to land on a page that sold out at second 50.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Sizing <code className="font-mono text-zinc-200">W</code> from stateless web servers floods Postgres anyway.
+        Validate signed admission tokens at the edge so backend brownouts do not break the queue, use first-arrival
+        timestamps (not random lottery polling), filter bots before the queue, and warn or close positions beyond{' '}
+        <code className="font-mono text-zinc-200">remaining ÷ seats_per_order ÷ conversion</code>.
+      </>
+    ),
+  },
+  {
+    id: 'hotel-ota-sync',
+    title: 'Hotel room-type counters, overbooking % & OTA sync lag vs. allotments',
+    category: 'Admission & channels',
+    summary: 'Lock multi-night counters in date order, model overbooking explicitly, and bound partner-channel oversell.',
+    definition: (
+      <>
+        Hotels usually sell fungible <strong>room types per night</strong> rather than named seats, storing one counter
+        row per <code className="font-mono text-zinc-200">(hotel_id, room_type_id, date)</code>. When inventory is
+        syndicated to Online Travel Agencies (OTAs), each partner sells from a cached copy that lags by{' '}
+        <code className="font-mono text-zinc-200">L</code> seconds—creating an oversell window of{' '}
+        <code className="font-mono text-zinc-200">partner rate × sync lag − stop-sell buffer</code>.
+      </>
+    ),
+    howItWorks: (
+      <>
+        A 3-night King room stay updates three rows (<code className="font-mono text-zinc-200">May 2, May 3, May 4</code>)
+        in one transaction—always locking dates in ascending order so overlapping stays never deadlock—checking{' '}
+        <code className="font-mono text-zinc-200">reserved + n &lt;= total × (1 + overbook%)</code> (for example, 10%
+        overbooking to offset expected no-shows). If an OTA pulls availability every 5 minutes (
+        <code className="font-mono text-zinc-200">L = 300 s</code>) and sells 0.02 rooms/s near sell-out, up to 6 rooms
+        can oversell unless you push real-time updates, set a stop-sell buffer (close OTA sales when remaining ≤ 6), or
+        fence off a fixed 10% allotment exclusively for that partner.
+      </>
+    ),
+    catchAtScale: (
+      <>
+        Fixed allotments guarantee zero cross-channel oversell but strand unsold partner rooms from direct buyers until
+        a cut-off deadline; stop-sell buffers trade lost marginal OTA sales against ~$400 guest walk costs. (Multi-region
+        active-active LWW and escrow counters are covered in <code className="font-mono text-zinc-200">ddia-06-replication</code>.)
+      </>
+    ),
+  },
+];
 
 // ===========================================================================
 // §1 brief
@@ -53,31 +408,31 @@ export const lenses = [
 export const naive = [
   {
     claim: '“Check availability, then insert the booking.”',
-    why: 'Two buyers read “open”, both insert a booking row. Each writes a different row, so neither row lock nor snapshot isolation’s first-updater-wins fires: it is the phantom/write-skew shape from M09. Only a constraint on the unit (unique index, conditional update of the seat row, exclusion constraint) or SERIALIZABLE stops it.',
+    why: 'Two buyers both read "open" in the seats table and then each inserts a brand-new row into bookings. Because they write two different rows, neither a row lock nor Snapshot Isolation’s first-updater-wins conflict fires—this is the exact phantom / write-skew shape from M09. Only a database-enforced guard on the unit itself (a unique index on (event_id, seat_id), a conditional UPDATE on the seat row, a range exclusion constraint, or SERIALIZABLE) blocks the second buyer.',
   },
   {
     claim: '“Best-available = SELECT … ORDER BY rank LIMIT 1 FOR UPDATE.”',
-    why: 'Every buyer selects the same head row. Waiters queue behind it; when it commits, Postgres re-checks the WHERE on the locked row, finds it held, and the waiter gets zero rows and retries. Throughput collapses to 1000 / T holds/s however many seats exist. FOR UPDATE SKIP LOCKED makes each buyer take a different row (verified Dec 2026: skips rows locked by others; “not appropriate for general purposes”, intended for queue-like tables).',
+    why: 'Every buyer’s query selects the exact same top-ranked open seat, creating a head-row convoy where hundreds of transactions queue behind one row lock. When buyer 1 commits, Postgres wakes each waiter, re-evaluates the WHERE clause on that locked row, sees it is now "held", and returns zero rows—forcing every loser to retry on the next row. Throughput collapses to 1,000 / T holds/s (e.g., 20/s at T = 50 ms) no matter how many thousands of seats are open. Adding FOR UPDATE SKIP LOCKED tells each transaction to skip locked rows and immediately grab the next free seat (verified Dec 2026: intended for queue-like tables, "not appropriate for general purposes").',
   },
   {
     claim: '“A Redis lock per seat makes it safe.”',
-    why: 'A lease lock (SET seat:K7 owner NX PX 5000) is released by time, not by the holder. If the holder stalls past the lease (GC, slow payment call inside the lock, container freeze) or the Redis primary fails over before the key replicates, a second buyer acquires the lock and both write. Without a DB constraint behind it, that is a double sale. With one, the lock adds a network hop and a second failure domain for no correctness gain (fencing tokens are M15).',
+    why: 'A Redis lock (SET seat:K7 owner NX PX 5000) is a time-based lease released by the clock, not by the worker holding it. If worker A stalls past 5 seconds—due to a GC pause, a slow payment call inside the lock, or a container freeze—or if an async-replicated Redis primary fails over before the key replicates, worker B acquires the lock and both insert bookings. Without a DB constraint behind it, you double-sell the seat; with a DB constraint, Redis adds an extra network hop and a second failure domain for zero extra safety (storage-side fencing tokens are covered in M15).',
   },
   {
     claim: '“Holds expire via a cleanup job / store TTL.”',
-    why: 'A seat counted as unavailable while any hold row exists is stranded until the sweeper runs. An hourly sweeper adds ~30 min average to a 10 min hold; DynamoDB TTL deletes expired items “typically within a few days” and expired items still appear in reads until deleted (verified Dec 2026, DynamoDB docs). The on-sale shows “sold out” while thousands of seats sit in dead holds, then they reappear in waves.',
+    why: 'If a seat counts as unavailable whenever any hold row exists, abandoned carts stay trapped until the cleanup mechanism actually deletes them. An hourly cron sweeper adds ~30 minutes on average to a 10-minute hold; DynamoDB TTL deletes expired items "typically within a few days" and expired items keep appearing in reads until removed (verified Dec 2026, DynamoDB docs). Fans see "sold out" while thousands of seats sit in dead holds, then inventory reappears in erratic waves hours later. Checking hold_expires_at < now() directly in the query (lazy expiry) sets expiry delay to zero.',
   },
   {
     claim: '“Clients retry on timeout; the API is a POST.”',
-    why: 'Under load, a reserve that commits after the client’s 3 s timeout is retried and creates a second hold for the same buyer. Without an idempotency key, overload converts directly into stranded inventory and breaches per-buyer limits.',
+    why: 'During an on-sale spike, a reserve transaction can commit in Postgres after the mobile client already gave up at its 3-second timeout. When the client retries a plain POST /reserve without an idempotency key, the server allocates a second hold for the same buyer—a ghost hold nobody sees or pays for. Overload immediately turns into stranded inventory and breaks per-buyer seat caps.',
   },
   {
     claim: '“Autoscale the app tier for the on-sale.”',
-    why: 'The bottleneck is the inventory rows, not stateless compute. Autoscaling reacts in minutes; the spike is seconds (SeatGeek: “autoscaling alone can’t absorb sudden spikes”) (verified Dec 2026). More app pods just add more contenders for the same rows.',
+    why: 'Stateless API servers are not the bottleneck; the hot inventory rows and primary DB commit rate are. Autoscaling also reacts in minutes while an on-sale surge hits in seconds (SeatGeek: "autoscaling alone can’t absorb sudden spikes") (verified Dec 2026). Adding more app pods simply piles more concurrent contenders onto the same saturated database.',
   },
   {
     claim: '“Queue everyone fairly.”',
-    why: 'A fair queue of 2M people for 28k orders makes 1.95M people wait 30+ minutes to be told “sold out” (Shopify’s first throttle: waits up to 40 min, often to find items sold out) (verified Dec 2026). Inventory-aware admission ends the queue early.',
+    why: 'Letting 2,000,000 fans sit in a FIFO queue for 28,000 possible orders forces ~1.95M people to wait 30+ minutes just to hit a "sold out" banner (Shopify’s first checkout throttle caused waits up to 40 minutes, often ending in sold-out carts) (verified Dec 2026). Inventory-aware admission calculates remaining supply ÷ seats per order ÷ conversion and warns or closes the queue early.',
   },
 ];
 
@@ -86,19 +441,19 @@ export const tradeoffs = [
     title: 'Where correctness lives: DB constraint vs distributed lock vs single writer',
     mid: '“Use a distributed lock (Redis/ZooKeeper) on the seat.”',
     signal:
-      'The unit’s row is the serialisation point; a unique/exclusion constraint or conditional update is the guard, idempotent and crash-safe; a single-writer queue per event (Kafka partition / SQS FIFO message group) is the alternative when the write path must be totally ordered or the store has no constraints, at the cost of an async “pending” UX and a per-event throughput ceiling; a Redis lock is only a latency shortcut and must never be the only guard.',
+      'Treat the inventory row itself as the serialization point: enforce uniqueness in the database via UNIQUE (event_id, seat_id), an EXCLUDE range constraint, or a conditional UPDATE that checks affected row count—all crash-safe and idempotent. Reach for a single-writer queue per event (a Kafka partition or SQS FIFO message group) only when you need strictly ordered command processing or your store lacks constraints, accepting an async "pending" UX and a per-event throughput ceiling. A Redis lease lock is strictly an optional latency shortcut to shed duplicate clicks early—never the sole guard.',
   },
   {
     title: 'Hold TTL and expiry mechanics vs conversion and stranded inventory',
     mid: '“Hold for 10 minutes.”',
     signal:
-      'TTL is a trade between payment completion (3-D Secure, wallets) and inventory velocity; abandoned holds = hold rate × (1 − conversion) are stranded for TTL + expiry delay (Little’s law); lazy expiry in the availability predicate makes delay 0; time to sell 99% ≈ k × (TTL + delay) with k = ln 100 / ln(1/(1 − c)) release waves; cap holds per buyer and shorten TTL for bot-like behaviour.',
+      'Hold TTL balances giving real buyers enough time to finish 3-D Secure or wallet flows against keeping inventory moving. By Little’s law, abandoned carts strand dead holds = hold rate × (1 − conversion) × (TTL + expiry delay). Putting hold_expires_at < now() directly into availability queries (lazy expiry) drops expiry delay to zero so time to sell 99% of seats stays near k × TTL (where k = ln 100 / ln(1/(1 − c)) release waves—about 5 waves at 60% conversion). Pair this with DB-enforced per-buyer hold caps and shorter TTLs for suspicious sessions.',
   },
   {
     title: 'Admission control vs fairness vs honesty',
     mid: '“Add a queue page.”',
     signal:
-      'Release rate is derived from the inventory write path (W = u·C/a), not from web capacity; tokens are signed and checked at the edge so the queue survives backend failure (Cloudflare, SeatGeek); FIFO by first-arrival timestamp (Shopify’s PID-controlled threshold fixed lottery-style variance); bots are filtered before the queue (Verified Fan, per-account caps); the queue is closed or positions are told “unlikely” once remaining inventory can’t reach them.',
+      'Derive the waiting-room release rate directly from the inventory write path (W = target_util × C_db / attempts_per_buyer), never from stateless web capacity. Issue signed access tokens validated at the edge so the queue keeps working even if origin backends degrade (Cloudflare, SeatGeek). Preserve fairness using first-arrival timestamps or FIFO time buckets (Shopify’s P-controller threshold eliminated random lottery variance), filter bots before the queue via registration and account caps, and close or warn queue positions once remaining seats ÷ seats per order ÷ conversion can no longer reach them.',
   },
 ];
 
@@ -130,12 +485,18 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The strongest booking store for single-region: <code>UNIQUE (event_id, seat_id)</code> on bookings, conditional{' '}
-        <code>UPDATE seats SET status='held', hold_id=:h, expires_at=now()+:ttl WHERE id=:s AND (status='open' OR expires_at &lt; now()) RETURNING id</code>{' '}
-        as the hold (lazy expiry built in), <code>EXCLUDE USING GIST (room WITH =, during WITH &amp;&amp;)</code> with{' '}
-        <code>btree_gist</code> for room-nights or time slots <em>(verified Dec 2026, PG docs)</em>.{' '}
-        <code>FOR UPDATE SKIP LOCKED</code> (9.5+) for best-available and for hold-expiry workers{' '}
-        <em>(verified, depesz / commit message)</em>. Holds per buyer: partial unique index or a counter row per buyer.
+        The strongest all-around single-region booking store. Enforce no-double-sale with{' '}
+        <code>UNIQUE (event_id, seat_id)</code> on confirmed bookings, claim holds atomically with{' '}
+        <code>
+          UPDATE seats SET status=&apos;held&apos;, hold_id=:h, expires_at=now()+:ttl WHERE id=:s AND
+          (status=&apos;open&apos; OR expires_at &lt; now()) RETURNING id
+        </code>{' '}
+        (giving instant lazy expiry when a cart lapses), and use{' '}
+        <code>EXCLUDE USING GIST (room WITH =, during WITH &amp;&amp;)</code> with <code>btree_gist</code> to block
+        overlapping hotel room-nights or time slots <em>(verified Dec 2026, PG docs)</em>. Use{' '}
+        <code>FOR UPDATE SKIP LOCKED</code> (Postgres 9.5+) so best-available queries and hold-cleanup workers skip
+        rows already locked by peers instead of piling into a head-row convoy <em>(verified, depesz / commit message)</em>.
+        Enforce per-buyer hold caps via a partial unique index or a per-buyer counter row in the same transaction.
       </>
     ),
   },
@@ -154,12 +515,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A conditional <code>PutItem</code>/<code>UpdateItem</code> per seat is a correct guard. Do not rely on TTL to
-        release holds: deletion happens “typically within a few days”, expired items still appear in reads and must be
-        filtered with a filter expression, and TTL deletes appear in Streams as service deletions{' '}
-        <em>(verified Dec 2026)</em>. Store <code>expires_at</code> and include it in the condition (
-        <code>attribute_not_exists(hold) OR expires_at &lt; :now</code>). A single hot item is bounded by its partition
-        (M01; not re-matrixed).
+        A conditional <code>PutItem</code> or <code>UpdateItem</code> keyed by seat is a genuine DB-enforced guard: only
+        one buyer can flip the item when the condition checks availability. The critical trap is relying on DynamoDB TTL
+        to release abandoned carts: background deletion happens &ldquo;typically within a few days&rdquo;, expired items
+        still show up in reads until removed (so queries must filter them out), and TTL deletions emit service-delete
+        events on DynamoDB Streams <em>(verified Dec 2026)</em>. Instead, store an explicit <code>expires_at</code>{' '}
+        timestamp and enforce lazy expiry right inside the write condition (
+        <code>attribute_not_exists(hold) OR expires_at &lt; :now</code>). Throughput on a single hot seat item is capped
+        by its partition limit (covered in M01; not re-matrixed here).
       </>
     ),
   },
@@ -178,10 +541,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        ETag <code>If-Match</code> gives optimistic concurrency per item; unique key policies are enforced within a logical
-        partition only, so partition inventory by event <em>(unverified)</em>. TTL deletion runs in the background on
-        leftover RUs; expired items are reportedly not returned by queries even before deletion{' '}
-        <em>(unverified; verify before claiming lazy semantics)</em>.
+        Passing the item&apos;s ETag in an <code>If-Match</code> header provides optimistic concurrency per seat (if
+        another buyer modified the item first, your write gets HTTP 412). Unique key policies only enforce uniqueness
+        inside a single logical partition, so you must partition inventory by <code>event_id</code>—which also means
+        one blockbuster event shares one logical partition&apos;s RU ceiling <em>(unverified)</em>. TTL cleanup runs in
+        the background using spare RUs; expired items are reportedly hidden from queries even before physical deletion{' '}
+        <em>(unverified; verify before relying on lazy semantics)</em>.
       </>
     ),
   },
@@ -200,9 +565,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Read-write transactions lock what they read; contention appears as <code>ABORTED</code> and client libraries re-run
-        the transaction function, so payment calls and emails must be outside it <em>(unverified mechanism names)</em>.
-        Row-deletion (TTL) policies are a cleanup tool, not a hold expiry <em>(unverified)</em>.
+        Spanner&apos;s read-write transactions acquire locks on read rows and abort conflicting writers with{' '}
+        <code>ABORTED</code>. Client libraries automatically re-run the entire transaction callback on abort, so any
+        external side effect placed inside the callback (charging a card, sending an email, calling a webhook) will run
+        multiple times—keep all side effects outside the transaction <em>(unverified mechanism names)</em>. Row-deletion
+        (TTL) policies reclaim storage asynchronously and should be treated as garbage collection, not instant hold
+        expiry <em>(unverified)</em>.
       </>
     ),
   },
@@ -221,9 +589,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Has <code>SKIP LOCKED</code> and <code>NOWAIT</code> <em>(unverified version: 8.0)</em>. Check-then-insert under the
-        default REPEATABLE READ takes next-key locks that block competing inserts but deadlock (M09); a unique index is
-        simpler. No exclusion constraints: date-range overlap needs per-night rows or a materialized per-room-night table.
+        Supports <code>FOR UPDATE SKIP LOCKED</code> and <code>NOWAIT</code> for lock-free best-available seat grabs{' '}
+        <em>(unverified version: 8.0)</em>. Avoid the check-then-insert pattern under MySQL&apos;s default{' '}
+        <code>REPEATABLE READ</code>: InnoDB takes next-key gap locks that frequently deadlock competing inserts (M09);
+        a unique index on <code>(event_id, seat_id)</code> or a conditional seat-row <code>UPDATE</code> is cleaner and
+        faster. Because MySQL lacks PostgreSQL&apos;s range <code>EXCLUDE</code> constraints, preventing overlapping
+        hotel stays requires one materialized counter or reservation row per room-night.
       </>
     ),
   },
@@ -242,9 +613,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <code>SET NX PX</code> gives a lease. ElastiCache replicates asynchronously, so a failover can lose a just-acquired
-        lock; MemoryDB’s durable log narrows that but does not fix holder pauses <em>(unverified durability detail)</em>.
-        Use only to shed duplicate clicks early; the DB constraint stays the guard.
+        <code>SET key val NX PX ms</code> creates a time-limited advisory lease, not a durable lock. ElastiCache
+        replicates asynchronously to standbys, so a primary failover can silently lose a just-acquired lock and let a
+        second buyer in; MemoryDB&apos;s durable transaction log narrows the failover loss window but still cannot stop
+        a stalled worker from waking up after its lease expired and writing to Postgres{' '}
+        <em>(unverified durability detail)</em>. Use it at most to shed obvious duplicate clicks early; keep the DB
+        constraint as the true guard.
       </>
     ),
   },
@@ -263,8 +637,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Majority-of-N acquisition reduces single-node loss but its safety still depends on bounded pauses and clock drift;
-        the debate and fencing tokens are M15 (Kleppmann’s analysis is reserved there).
+        Acquiring the lock across a majority of N independent Redis primaries eliminates single-node failover loss, but
+        safety still hinges on bounded process pauses and clock drift—if a worker freezes past the lease TTL, the
+        storage layer still accepts its stale write unless protected by a monotonic fencing token. Full lease-safety and
+        fencing mechanics belong to M15 (Kleppmann&apos;s analysis is reserved there).
       </>
     ),
   },
@@ -283,10 +659,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        One message group per event gives ordered, single-consumer application of reserve commands; throughput limits per
-        queue and per group, and the 5-minute deduplication window, need checking <em>(all unverified)</em>. UX becomes
-        async (“we’re confirming your seats”). The consumer still writes with a DB guard so a redelivered message is
-        harmless.
+        Routing all reserve commands for one event into a single SQS FIFO message group gives one ordered consumer
+        eliminating row-lock contention, at the cost of a per-group throughput ceiling and an async &ldquo;we&apos;re
+        confirming your seats&rdquo; UX; exact queue/group rate limits and the 5-minute deduplication window should be
+        verified against current AWS docs <em>(all unverified)</em>. Because SQS guarantees at-least-once delivery on
+        visibility timeout, the consumer must still write through a DB unique constraint or idempotency key so
+        redelivered messages never double-book.
       </>
     ),
   },
@@ -305,8 +683,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Sessions give FIFO with one active receiver per session id (event); session lock expiry causes redelivery, so
-        handlers must be idempotent <em>(unverified)</em>.
+        Mapping each <code>event_id</code> to a Service Bus session ensures strict FIFO ordering with one active
+        receiver processing reserve requests sequentially; scheduled messages can trigger hold cleanup. If the worker
+        loses its session lock during a pause or crash, another worker receives the redelivered messages—so the DB write
+        must still be idempotent and guarded <em>(unverified)</em>.
       </>
     ),
   },
@@ -325,8 +705,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Single consumer per partition gives a single writer; a consumer-group rebalance pauses every event on that
-        partition (M05 mechanics, not re-taught). Hot events need a dedicated partition.
+        Keying reserve commands by <code>event_id</code> funnels all writes for an event to one partition and one
+        consumer, removing DB lock contention at the cost of a single-threaded ceiling and async UX. Any consumer-group
+        rebalance pauses command processing for every event assigned to that partition (M05 mechanics, not re-taught),
+        so blockbuster on-sales need dedicated partitions.
       </>
     ),
   },
@@ -345,8 +727,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        An AWS Solutions implementation (API Gateway, Lambda, DynamoDB/ElastiCache, CloudFront) that issues queue positions
-        and signed tokens; you operate it <em>(unverified composition)</em>.
+        A reference architecture you deploy and operate inside your own AWS account (typically API Gateway, Lambda,
+        DynamoDB/ElastiCache, and CloudFront) that assigns FIFO queue positions and issues signed JWT admission tokens
+        checked at the edge—not a turnkey managed SaaS product <em>(unverified composition)</em>.
       </>
     ),
   },
@@ -365,8 +748,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Azure has no first-party waiting room <em>(unverified)</em>; Queue-it integrates at the edge with signed tokens.
-        Front Door WAF rate limits are not a queue.
+        Azure does not ship a first-party virtual waiting room <em>(unverified)</em>, so teams typically pair Azure
+        Front Door with Queue-it at the edge to validate signed admission tokens before requests hit origin. Note that
+        Front Door WAF rate limits drop traffic instead of holding fans in a fair FIFO queue.
       </>
     ),
   },
@@ -385,8 +769,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Good bot filtering and per-client rate limits <em>(unverified features)</em>, but no FIFO queue: rejected users
-        retry and the fastest clients (bots) win.
+        Useful for filtering automated bot fleets and enforcing per-IP or per-client rate caps{' '}
+        <em>(unverified features)</em>, but rate limiting is not a FIFO waiting room: throttled fans receive HTTP 429
+        and hammer refresh, turning the on-sale into a race that the fastest scripts win.
       </>
     ),
   },
@@ -405,10 +790,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Admission by Total Active Users and New Users per Minute; users grouped into one-minute buckets served oldest-first;
-        slots split across data centres by traffic ratio from two minutes earlier, then evenly across workers, synced
-        through Durable Objects; state in an encrypted cookie <em>(verified Dec 2026, Cloudflare 2021)</em>. Overshoot is
-        local and small by design.
+        Caps concurrency via two dials—Total Active Users and New Users per Minute—grouping waiting fans into
+        one-minute FIFO buckets served oldest-first. Edge slots are allocated across data centres using the traffic
+        ratio from two minutes earlier and split evenly across Workers, synced via Durable Objects while each fan&apos;s
+        queue state lives in an encrypted cookie <em>(verified Dec 2026, Cloudflare 2021)</em>. Because each edge worker
+        decides locally without a synchronous global call, propagation delay causes only small, bounded local overshoot
+        by design.
       </>
     ),
   },
@@ -428,27 +815,27 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'GPU capacity is reservation inventory',
-    text: 'Time-boxed accelerator reservations (e.g. capacity blocks for ML on the major clouds, unverified product names) are room-nights: per-cluster-per-hour counters or range exclusion constraints, holds with TTL during checkout, and partner/region syndication with stop-sell buffers.',
+    text: 'Time-boxed accelerator reservations (such as cloud ML capacity blocks; unverified product names) behave exactly like hotel room-nights: per-cluster-per-hour counters or Postgres range exclusion constraints, short checkout holds with lazy expiry, and regional/partner syndication guarded by stop-sell buffers.',
   },
   {
     concept: 'Inference admission is a waiting room',
-    text: 'An LLM serving fleet has a hard KV-cache budget; admitting requests faster than the batch scheduler can hold their KV blocks causes preemption and recompute. Release rate should be derived from KV-cache capacity (the “inventory write path”), with a FIFO or priority queue in front, not from HTTP concurrency.',
+    text: 'An LLM serving fleet has a hard GPU KV-cache memory budget; admitting prompts faster than the batch scheduler can hold their KV blocks forces preemption and costly recompute. Size the release rate from KV-cache capacity (the real "inventory write path") with a FIFO or priority queue in front—not from HTTP server concurrency.',
   },
   {
     concept: 'KV-cache blocks are held seats',
-    text: 'A request that stalls (slow client streaming, tool call) keeps its blocks; hold TTLs and lazy reclamation for idle sessions are the same stranded-inventory math (dead blocks = idle rate × (timeout + reclaim delay)).',
+    text: 'A request that stalls mid-generation (slow client streaming or a long external tool call) pins scarce KV blocks just like an abandoned ticket cart. Hold timeouts and lazy reclamation obey the exact same Little’s-law stranded-inventory formula: dead blocks = idle rate × (timeout + reclaim delay).',
   },
   {
     concept: 'Agents book on your behalf',
-    text: 'Agentic tool calls (reserve_seat, book_room) are retried by the agent loop on timeouts and model re-plans; without an idempotency key per intent, an agent creates duplicate holds exactly like a mobile client. Give the tool a client-generated key and return the original hold.',
+    text: 'Autonomous agent loops routinely retry tool calls (reserve_seat, book_room) after network timeouts or model re-plans. Without an idempotency key per booking intent, an agent creates ghost duplicate holds just like a mobile app—require a client-generated key on every tool call and replay the original hold.',
   },
   {
     concept: 'AI bots in on-sales',
-    text: 'LLM-driven browsing agents look like humans to naive bot checks; per-account hold caps, verified-fan registration and hold TTL shortening for suspicious sessions matter more than CAPTCHAs.',
+    text: 'LLM-driven browser agents mimic human clicks well enough to bypass basic CAPTCHAs. Defending fair access depends more on pre-sale registration (Verified Fan), DB-enforced per-account hold caps, and shorter hold TTLs for suspicious sessions than on visual puzzles.',
   },
   {
     concept: 'Quota and credit pools',
-    text: 'Per-tenant token quotas sold across “channels” (API keys, regions) behave like partner inventory: a lagging shared counter oversells by rate × sync lag; use allotments per region or a stop-sell buffer.',
+    text: 'Per-tenant token quotas spent concurrently across multiple regions or API keys behave like OTA hotel channels: a lagging shared counter oversells by spend rate × sync lag. Bound exposure with fixed per-region allotments or a stop-sell buffer near zero.',
   },
 ];
 
@@ -550,20 +937,27 @@ export const flaws: DesignFlaw[] = [
     category: 'Correctness / lease lock',
     comment: (
       <>
-        The Redis key is a lease: it is released by the clock, not by the holder. Any holder that stalls past five seconds (a
-        GC pause, a slow Postgres commit at peak, a container freeze) loses the lock while it still believes it owns the
-        seat; the next buyer acquires it and both insert into <code>bookings</code>. A Redis primary failover can also drop
-        a just-written key because replication is asynchronous. With no unique constraint, nothing in the database stops the
-        second row: two people get the same seat, and you find out at the gate. “Redis serializes access” is true only while
-        every holder finishes inside the lease.
+        A Redis <code>SET NX PX 5000</code> key is a time-based <strong>advisory lease</strong>: Redis deletes it after
+        five seconds whether or not the worker finished. If worker A stalls past five seconds (a GC pause, a slow
+        Postgres commit during the on-sale spike, or a container freeze), worker A still believes it owns the seat while
+        worker B grabs the expired lock—and both insert rows into <code>bookings</code>. An asynchronous Redis primary
+        failover can also drop a newly acquired key before it reaches the replica. With no unique constraint in
+        Postgres, nothing stops the second row: two fans buy the exact same seat, and you only discover it when they
+        scan tickets at the gate. &ldquo;Redis serializes access&rdquo; holds only when every worker finishes inside the
+        lease and Redis never fails over.
       </>
     ),
     fix: (
       <>
-        Make the database the guard: <code>UNIQUE (event_id, seat_id)</code> on bookings and a conditional hold{' '}
-        <code>UPDATE seats SET status='held', hold_id=:h, expires_at=now()+'10 min' WHERE id=:s AND (status='open' OR expires_at &lt; now())</code>{' '}
-        checked for one affected row. Drop the Redis lock, or keep it only to reject duplicate clicks early. If an external
-        lock is ever required, the write must carry a fencing token the store checks (M15).
+        Enforce correctness inside Postgres: add <code>UNIQUE (event_id, seat_id)</code> on <code>bookings</code> and
+        claim holds with one conditional{' '}
+        <code>
+          UPDATE seats SET status=&apos;held&apos;, hold_id=:h, expires_at=now()+&apos;10 min&apos; WHERE id=:s AND
+          (status=&apos;open&apos; OR expires_at &lt; now())
+        </code>
+        , checking that exactly 1 row was updated. Drop the Redis lock altogether, or keep it strictly as a fast
+        pre-filter to shed obvious duplicate clicks. If an external lock is ever needed, writes must pass a monotonic
+        fencing token validated by the database (M15).
       </>
     ),
   },
@@ -574,18 +968,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Contention',
     comment: (
       <>
-        Every best-available request selects the same lowest-rank open seat, so all of them wait on one row lock. When the
-        holder commits, each waiter re-evaluates the <code>WHERE</code> against the locked row, finds it held, and returns
-        zero rows; the app retries and queues again on the next head. With a 50 ms transaction the whole event sells at
-        about 20 seats/s however many seats exist, and the waiters pin connections the pick-your-seat flow needs. At 40,000
-        buyers in the first minute that is a 33-minute spinner (<code>40,000 ÷ 20/s</code>).
+        Every concurrent best-available request picks the exact same lowest-rank open seat (e.g. <code>rank=1</code>),
+        forming a <strong>head-row convoy</strong> behind a single row lock. When the first buyer commits and marks it
+        held, Postgres wakes every queued transaction, re-evaluates the <code>WHERE status=&apos;open&apos;</code>{' '}
+        predicate against that locked row, finds it no longer matches, and returns zero rows—forcing every waiter to
+        retry and pile onto <code>rank=2</code>. With a 50 ms transaction, the entire arena sells at roughly{' '}
+        <code>1,000 / 50 ms = 20 seats/s</code> regardless of how many seats remain, while blocked waiters exhaust DB
+        connections needed by pick-your-seat buyers. At 40,000 buyers in the first minute, that creates a 33-minute
+        spinner (<code>40,000 ÷ 20/s</code>).
       </>
     ),
     fix: (
       <>
-        <code>… ORDER BY rank LIMIT :n FOR UPDATE SKIP LOCKED</code> so each transaction takes the next unlocked seats; keep
-        the transaction to the single statement plus the hold update. For adjacent-seat blocks, lock candidate blocks with{' '}
-        <code>SKIP LOCKED</code> in rank order. Pre-partition the seat map by section if one section is still hot.
+        Switch to <code>… ORDER BY rank LIMIT :n FOR UPDATE SKIP LOCKED</code> so each transaction skips seats already
+        locked by peers and immediately claims the next open rows; keep the transaction tight (only the select and hold
+        update). For contiguous seat blocks, lock candidate blocks in rank order with <code>SKIP LOCKED</code>, and
+        partition hot sections if needed.
       </>
     ),
   },
@@ -596,19 +994,21 @@ export const flaws: DesignFlaw[] = [
     category: 'Hold lifecycle',
     comment: (
       <>
-        A seat is unavailable while <em>any</em> hold row exists, so an abandoned ten-minute hold blocks the seat for ten
-        minutes plus up to an hour (≈ 40 minutes on average). At a 60% checkout conversion, ≈ 40% of first-minute holds are
-        abandoned: the event shows sold out while thousands of seats sit in dead holds, then they reappear in hourly waves
-        and buyers who left the queue never see them. The cron’s large delete at the top of the hour also competes with
-        checkout writes.
+        Treating a seat as unavailable whenever <em>any</em> row exists in <code>holds</code> turns every abandoned
+        checkout into a long-lived <strong>dead hold</strong>. An abandoned 10-minute hold stays blocked until the top
+        of the hour—adding 30 minutes on average, so each seat sits idle for ~40 minutes instead of 10. At 60% checkout
+        conversion, ~40% of first-minute holds are abandoned: the site flashes &ldquo;sold out&rdquo; while thousands of
+        seats are stranded, then seats reappear in hourly waves after disappointed fans have already left. The massive
+        top-of-hour bulk <code>DELETE</code> also contends with live checkout writes.
       </>
     ),
     fix: (
       <>
-        Put expiry in the availability predicate (<code>status='open' OR expires_at &lt; now()</code>) and in the
-        conditional hold update so an expired hold is reclaimable the instant it expires (lazy expiry). Delete expired rows
-        later in small batches (<code>DELETE … WHERE id IN (SELECT id … LIMIT 1000 FOR UPDATE SKIP LOCKED)</code>). Emit
-        “dead hold seat-minutes” as an on-sale metric.
+        Use <strong>lazy expiry</strong>: encode expiry directly in the availability check and conditional update (
+        <code>status=&apos;open&apos; OR expires_at &lt; now()</code>) so expired holds become claimable the instant
+        their TTL lapses (zero expiry delay). Prune old rows later in small background batches (
+        <code>DELETE … WHERE id IN (SELECT id … LIMIT 1000 FOR UPDATE SKIP LOCKED)</code>) and graph &ldquo;dead-hold
+        seat-minutes&rdquo; on your on-sale dashboard.
       </>
     ),
   },
@@ -619,18 +1019,20 @@ export const flaws: DesignFlaw[] = [
     category: 'API idempotency',
     comment: (
       <>
-        Under on-sale load some reserves commit after the app’s three-second timeout. The retry creates a second hold, then
-        a third: the buyer holds seats they will never pay for, the eight-seat limit is counted per request rather than per
-        intent, and each duplicate strands a seat for the hold TTL. Overload is converted directly into lost inventory, at
-        exactly the moment inventory is scarcest. Jittered backoff spreads the retries; it doesn’t make them safe.
+        Under on-sale spike latency, some reserve transactions commit in Postgres at 3.5 s—just after the mobile app
+        timed out at 3 s. Because each retry mints a fresh hold, the client accidentally locks a second and third seat
+        the buyer never sees or pays for (<strong>ghost holds</strong>). Per-buyer eight-seat limits are checked per
+        request rather than per intent, and every duplicate strands a seat for the full hold TTL right when supply is
+        scarcest. Jittered backoff spreads traffic over time; it does not make a non-idempotent <code>POST</code> safe.
       </>
     ),
     fix: (
       <>
-        Require an <code>Idempotency-Key</code> per reserve intent (client-generated UUID), store it with a unique index{' '}
-        <code>(buyer_id, key)</code> in the same transaction as the hold, and return the original hold on retry (409 if
-        still in progress or if parameters differ). Enforce the per-buyer limit on active holds in the database, not in the
-        client. Expire keys after the hold TTL plus a margin.
+        Require a client-generated <code>Idempotency-Key</code> UUID per reserve intent, persist it with{' '}
+        <code>UNIQUE (buyer_id, key)</code> inside the same Postgres transaction as the hold, and replay the original
+        hold on retry (returning <code>409 Conflict</code> if the first request is still in flight or payload parameters
+        changed). Enforce the eight-seat cap against active DB holds—never in the client—and reap keys after the hold
+        TTL plus a safety margin.
       </>
     ),
   },
@@ -668,26 +1070,29 @@ export const estimate: EstimationExercise = {
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Release rate: <code>0.7 × 1,000 ÷ 1.25 = 560 buyers/s</code>. Sizing from web capacity instead (say 5,000/s) would
-        put <code>5,000 × 1.25 = 6,250</code> txn/s on a 1,000/s database.
+        <strong>Release rate:</strong> <code>W = u × C ÷ attempts = 0.7 × 1,000 ÷ 1.25 = 560 buyers/s</code>. Sizing
+        from stateless web servers (say 5,000/s) would push <code>5,000 × 1.25 = 6,250 txn/s</code> onto a 1,000 txn/s
+        primary and saturate it immediately.
       </li>
       <li>
-        Fully held: <code>560 × 2.5 = 1,400 seats/s</code>; <code>70,000 ÷ 1,400 = 50 s</code>. The visible “sold out”
-        happens in under a minute.
+        <strong>First &ldquo;sold out&rdquo;:</strong> <code>560 buyers/s × 2.5 seats/order = 1,400 seats/s</code>;{' '}
+        <code>70,000 ÷ 1,400 = 50 s</code>. Every seat is held (though 40% will be abandoned) in under one minute.
       </li>
       <li>
-        Holds needed: <code>70,000 ÷ 2.5 = 28,000 orders</code>; <code>28,000 ÷ 0.6 ≈ 46,667 holds</code>. About 28,000
-        seats (40%) come back 10 minutes after the first wave, then 40% of those, and so on:{' '}
-        <code>ln 100 / ln(1/0.4) ≈ 5</code> waves × 10 min ≈ 50 min to sell 99%. With an hourly sweeper each wave takes ≈ 40
-        min on average: ≈ 3.3 h.
+        <strong>Total holds needed:</strong> <code>70,000 ÷ 2.5 = 28,000</code> paid orders; since only 60% of holds
+        convert, you need <code>28,000 ÷ 0.6 ≈ 46,667 holds</code>. About 28,000 seats (40%) expire and return 10 min
+        after wave 1, then 40% of those after wave 2, taking <code>ln 100 / ln(1/0.4) ≈ 5</code> waves × 10 min ≈ 50 min
+        to sell 99% under lazy expiry. With an hourly sweeper (+30 min avg delay), each wave stretches to ~40 min (≈ 3.3 h).
       </li>
       <li>
-        Queued for nothing: <code>2,000,000 − 46,667 ≈ 1,953,333 ≈ 1.95M</code>. The honest design tells them early
-        (Ticketmaster’s own statement: demand implied over 900 stadium shows) <em>(verified Dec 2026)</em>.
+        <strong>Queued for nothing:</strong> <code>2,000,000 − 46,667 ≈ 1,953,333 ≈ 1.95M</code> fans can never obtain
+        a ticket. Honest waiting rooms warn them early (Ticketmaster noted Eras Tour demand implied over 900 stadium
+        shows) <em>(verified Dec 2026)</em>.
       </li>
       <li>
-        Position 1,000,000: <code>1,000,000 ÷ 560 ≈ 1,786 s ≈ 30 min</code> to reach a page that has been sold out since
-        second 50. Close the queue when <code>remaining seats ÷ 2.5 ÷ 0.6 &lt; position</code>.
+        <strong>Wait at position 1,000,000:</strong> <code>1,000,000 ÷ 560 buyers/s ≈ 1,786 s ≈ 30 min</code> spent
+        watching a progress bar for an event that sold out at second 50. Close or warn the queue once{' '}
+        <code>remaining seats ÷ 2.5 ÷ 0.6 &lt; position</code>.
       </li>
     </ol>
   ),
@@ -705,31 +1110,36 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Release rate from the bottleneck',
-        midLevel: '“A queue page in front.”',
-        signal: 'W = u·C_inventory / attempts per buyer, adjusted by a controller on DB utilisation or hold rate; not web-tier capacity.',
-        redFlag: '“Autoscale the API.”',
+        midLevel: '“Put a queue page in front of the website.”',
+        signal:
+          'Derive release rate from the inventory write path: W = target_util × C_inventory / attempts_per_buyer (not web-server capacity), dynamically steered by a feedback controller watching DB utilization, lock waits, or hold rate.',
+        redFlag: '“Autoscale the API tier to handle the 3M spike.”',
       },
       {
         criterion: 'Fairness',
-        midLevel: '“Random lottery polling” (Shopify v1 variance).',
-        signal: 'Arrival token/timestamp signed at first visit; FIFO buckets (Cloudflare one-minute buckets, Shopify timestamp threshold); randomised pre-queue for people who arrive before open, then FIFO.',
+        midLevel: '“Random lottery polling on refresh” (which caused 40-minute wait variance in Shopify v1).',
+        signal:
+          'Sign a first-arrival timestamp or FIFO bucket token at entry (Cloudflare one-minute buckets; Shopify’s P-controller timestamp threshold). Randomize people who arrived before 10:00 in a pre-queue, then enforce strict FIFO after open.',
       },
       {
-        criterion: 'Edge-validated tokens',
-        signal: 'Access token checked at the edge without a backend call, queue state decoupled from the product stack (SeatGeek: separate infra), fail-open vs fail-closed decision made in advance.',
+        criterion: 'Edge-validated tokens & failure isolation',
+        signal:
+          'Validate signed admission tokens at the CDN/edge without calling origin, run the waiting room on separate infrastructure from the ticketing stack (SeatGeek pattern), and define fail-open vs. fail-closed behavior ahead of time.',
       },
       {
-        criterion: 'Bots and limits',
-        signal: 'Registration/verified fans, per-account hold caps enforced in the DB, short TTL for suspicious sessions; bots are filtered before the queue, not by the queue.',
+        criterion: 'Bots and per-account limits',
+        signal:
+          'Filter bots before the queue via pre-sale registration (Verified Fan) and edge challenges, enforce per-account active hold caps inside the database, and shorten hold TTLs for suspicious sessions.',
       },
       {
-        criterion: 'Honesty',
-        signal: 'Inventory-aware cut-off: stop admitting or tell positions beyond remaining/seatsPerOrder/conversion they are unlikely; expose returned-hold waves.',
-        redFlag: '“Keep everyone queued until sold out.”',
+        criterion: 'Honesty & early cut-off',
+        signal:
+          'Compute remaining inventory ÷ seats_per_order ÷ conversion; warn or close queue positions past that threshold instead of letting millions wait for nothing, and clearly communicate returned-hold waves.',
+        redFlag: '“Keep everyone waiting in line until every last ticket is paid.”',
       },
     ],
     modelAnswer:
-      'As above; cite Ticketmaster 2022 (bots and code-less fans drove 3.5B requests) and SeatGeek/Cloudflare designs; target a measurable SLO (holds/s, reserve p99, % of admitted buyers who get a hold).',
+      'Size the waiting room release rate W = u × C_db / attempts directly from the inventory primary (with a dynamic feedback loop on DB load and reserve p99), run it on isolated edge infrastructure using signed FIFO tokens validated without origin calls (Cloudflare / SeatGeek pattern), randomize pre-open arrivals then serve FIFO, block bots ahead of the queue with pre-registration and DB-enforced account caps, and close/warn positions beyond remaining ÷ seats_per_order ÷ conversion (avoiding the Ticketmaster 2022 3.5B-request pile-up). Track holds/s, reserve p99, and % of admitted buyers who secure a hold.',
   },
   {
     id: 'mastery-10-reservation-system-redis-vs-postgres',
@@ -742,20 +1152,34 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Diagnosis',
-        midLevel: '“Need a lock.”',
-        signal: 'Check-then-insert race (phantom shape, M09), likely no unique constraint or capacity check in one statement.',
-        redFlag: '“Add a sleep/retry.”',
+        midLevel: '“We need a lock around the booking code.”',
+        signal:
+          'Identify the root cause as a check-then-insert race (the phantom / write-skew shape from M09): two requests both saw remaining spots > 0 and inserted separate booking rows with no DB constraint or atomic counter check.',
+        redFlag: '“Add a short sleep and retry on conflict.”',
       },
       {
         criterion: 'DB guard',
-        signal: 'Per-spot rows with UNIQUE (class_id, spot_no), or capacity counter UPDATE classes SET booked = booked + 1 WHERE id = :c AND booked < capacity, plus UNIQUE (class_id, member_id).',
+        signal:
+          'Use Postgres as the source of truth: either per-spot rows with UNIQUE (class_id, spot_no), or an atomic counter UPDATE classes SET booked = booked + 1 WHERE id = :c AND booked < capacity RETURNING booked, plus UNIQUE (class_id, member_id) so one member cannot book the same class twice.',
       },
-      { criterion: 'Why not Redis', signal: 'Lease expiry and failover make it advisory; a second failure domain; still need the constraint; fencing would be required (M15).' },
-      { criterion: 'Contention', signal: 'A class is a hot row at 7 a.m.: atomic single-statement update holds the lock ~1 ms; SKIP LOCKED if assigning specific spots; waitlist via a queue table.' },
-      { criterion: 'Idempotency', signal: 'Booking API keyed by client idempotency key; return the existing booking on retry.' },
+      {
+        criterion: 'Why not Redis',
+        signal:
+          'Explain that a Redis SET NX PX lock is only an advisory lease: a worker GC pause past the lease or an async failover allows double booking unless the DB still enforces a constraint (and real external lock safety requires fencing tokens from M15). Redis also adds a second failure domain.',
+      },
+      {
+        criterion: 'Contention',
+        signal:
+          'At a few hundred bookings/s, a single-statement conditional UPDATE holds the class row lock for ~1 ms—plenty of headroom without a distributed lock. Use FOR UPDATE SKIP LOCKED if assigning specific bike/mat spots, and model the waitlist as a simple queue table.',
+      },
+      {
+        criterion: 'Idempotency',
+        signal:
+          'Require a client-generated idempotency key per booking attempt stored in the same transaction so flaky mobile retries at 7 a.m. return the existing booking instead of consuming a second spot.',
+      },
     ],
     modelAnswer:
-      'Postgres with a conditional counter update or unique spot rows, idempotency key, SKIP LOCKED waitlist promotion; Redis only as an optional rate limiter.',
+      'Ship Postgres alone—no Redis lock. Fix the check-then-insert race with either an atomic conditional counter (UPDATE classes SET booked = booked + 1 WHERE id = :c AND booked < capacity) or per-spot rows with UNIQUE (class_id, spot_no) plus UNIQUE (class_id, member_id), pair it with a transactional API idempotency key for mobile retries, and use FOR UPDATE SKIP LOCKED for specific spot assignment or waitlist promotion. A Redis lease still needs the DB constraint behind it to survive pauses and failovers, so use Redis at most as an optional per-user rate limiter.',
   },
   {
     id: 'mastery-10-reservation-system-partner-inventory',
@@ -768,20 +1192,34 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Model',
-        midLevel: '“Call the OTA API faster.”',
-        signal: 'Each channel sells from a lagging copy; expected oversell ≈ channel sales rate × sync lag near sell-out; it’s a replicated counter with no write coordination.',
-        redFlag: '“Distributed transaction with every OTA.”',
+        midLevel: '“Poll the OTA API more frequently.”',
+        signal:
+          'Frame the bug clearly: each OTA sells from a lagging replica of room-night counts with no cross-company write coordination, so expected oversell near sell-out ≈ partner sales rate × sync lag (5 min).',
+        redFlag: '“Run a distributed transaction (2PC) across all four OTAs.”',
       },
       {
         criterion: 'Levers',
-        signal: 'Push (ARI updates on every change) instead of pull; stop-sell buffer (close channels when remaining ≤ k); allotments per channel with release-back cut-off; overbooking % chosen by expected no-show rate vs walk cost (industry practice, unverified terminology).',
+        signal:
+          'Combine four concrete levers: (1) switch from 5-minute pull to event-driven push (Availability, Rates & Inventory / ARI updates on every change); (2) add a stop-sell buffer closing OTA channels when remaining rooms ≤ k; (3) carve out fixed allotments for the highest-volume OTA with an automated release-back cut-off; and (4) tie explicit overbooking % to historical no-show rates vs. ~$400 walk cost (industry practice, unverified terminology).',
       },
-      { criterion: 'Ownership', signal: 'Inventory has one owner (the property system); channels hold allotments or request holds through it (Hard Parts Ch 9 single-writer ownership).' },
-      { criterion: 'Reconciliation', signal: 'Nightly and near-real-time reconciliation of channel reservations vs PMS; detect and resolve before arrival; metrics: oversells/night, walk cost, unsold allotment.' },
-      { criterion: 'Economics', signal: 'Zero oversell costs revenue (buffers, unsold allotments); choose the buffer where marginal walk cost = marginal lost sale.' },
+      {
+        criterion: 'Ownership',
+        signal:
+          'Keep one authoritative inventory owner—the hotel Property Management System (PMS)—applying Software Architecture: The Hard Parts Ch 9 single-writer ownership; OTAs either draw from fenced allotments or confirm holds through the PMS.',
+      },
+      {
+        criterion: 'Reconciliation',
+        signal:
+          'Run near-real-time and nightly reconciliation comparing OTA booking feeds against the PMS so discrepancies are caught days before check-in rather than at the front desk; track oversells/night, walk cost, and unsold allotment waste.',
+      },
+      {
+        criterion: 'Economics',
+        signal:
+          'Push back honestly on "zero oversells with zero lost revenue": stricter buffers and unused allotments leave rooms empty. Set the stop-sell threshold where the marginal cost of walking one guest (~$400 + reputation) equals the expected lost revenue of closing OTA sales one room earlier.',
+      },
     ],
     modelAnswer:
-      'Push-based updates, per-property stop-sell buffer sized from channel sales rate × lag, allotments for the high-volume OTA, explicit overbooking budget tied to no-show forecasts, reconciliation job with alerts.',
+      'Explain why "zero oversells and zero lost revenue" is a direct trade-off: with 5-minute pull lag, OTAs sell from stale counts (oversell ≈ partner rate × sync lag). Keep the PMS as the single authoritative owner, move from 5-minute polling to push-based ARI updates on inventory changes, enforce per-property stop-sell buffers sized from peak OTA sales rate × lag, grant fenced fixed allotments (with an evening release-back cut-off) to the highest-volume OTA, set an explicit overbooking budget calibrated to no-show forecasts vs. ~$400 walk cost, and run automated PMS-vs-OTA reconciliation with pre-arrival alerts.',
   },
 ];
 
@@ -796,29 +1234,29 @@ export const mcq: MultipleChoiceExercise = {
       id: 'unique',
       text: 'A unique index on bookings (event_id, seat_id).',
       correct: true,
-      explanation: 'The second insert fails regardless of timing, retries or client bugs.',
+      explanation: 'Correct: Postgres enforces uniqueness on the index entry itself, so the second insert fails regardless of timing, retries, or app bugs.',
     },
     {
       id: 'redis',
       text: 'A Redis SET seat:{id} NX PX 5000 lock taken before inserting the booking.',
-      explanation: 'Wrong: the lease can expire while the holder is paused, and an async-replicated failover can lose the key.',
+      explanation: 'Wrong: a Redis lock is an advisory lease—if the holder stalls past 5 s or an async replica promotes during failover, a second buyer acquires the lock and both insert bookings.',
     },
     {
       id: 'conditional',
       text: "UPDATE seats SET status = 'held' WHERE id = :s AND status = 'open', treating 0 affected rows as “taken”.",
       correct: true,
-      explanation: 'The row lock plus the re-checked predicate lets exactly one transaction flip the row.',
+      explanation: 'Correct: Postgres locks the seat row for the first writer, then re-checks status = \'open\' for any concurrent writer—so only one transaction updates the row and sees 1 affected row.',
     },
     {
       id: 'rr-check',
       text: 'SELECT status at REPEATABLE READ, then INSERT INTO bookings if open (no constraint).',
-      explanation: 'Wrong: both transactions insert different rows; snapshot isolation has no write-write conflict to detect.',
+      explanation: 'Wrong: both transactions see "open" in their snapshot and insert two separate rows into bookings, so Snapshot Isolation detects no write-write conflict (the M09 phantom / write-skew shape).',
     },
     {
       id: 'exclude',
       text: 'EXCLUDE USING GIST (room WITH =, during WITH &&) on room reservations.',
       correct: true,
-      explanation: 'Overlapping ranges for the same room are rejected by the constraint (verified, PG docs).',
+      explanation: 'Correct: Postgres rejects any new reservation whose date range overlaps an existing reservation for the same room (verified, PG docs).',
     },
   ],
 };

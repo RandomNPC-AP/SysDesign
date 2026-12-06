@@ -597,27 +597,27 @@ export function toResult(m: Model): SimulationResult {
       label: 'Consumed / produced',
       value: `${fmtRate(m.T)} / ${fmtRate(m.R)} msgs/s`,
       tone: m.g <= 1e-9 ? 'ok' : m.T >= 0.5 * m.R ? 'warn' : 'bad',
-      hint: 'T = Σ min(load, 1000 / cost) over active consumers, minus stalled and evicted ones',
+      hint: 'Actual processing throughput vs. incoming traffic: sums each active consumer\'s min(assigned load, 1000 / cost ms), subtracting stalled or evicted consumers. Whenever Consumed < Produced, lag grows continuously.',
     },
     {
       label: 'Lag (oldest unread)',
       value: `${lagLabel} (${fmtMsgs(m.lagMsgs)} msgs)`,
       tone: lagTone(m.ageS),
-      hint: 'Age of the oldest unread message at 10 min = a × 600 s, where a = 1 − μ / load of the busiest consumer; count = (R − T) × 600',
+      hint: 'How stale the oldest unread event is after 10 minutes of this workload (age = a × 600 s, where a = 1 − consumer capacity ÷ busiest consumer load). Message count is total backlog = (produced − consumed) × 600 s.',
     },
     {
       label: 'Retention cliff',
       value: cliffLabel,
       tone: m.cliffS === null ? 'ok' : m.cliffS < 86_400 ? 'bad' : m.cliffS < 7 * 86_400 ? 'warn' : 'ok',
       hint: log
-        ? 'retention / a: when unread data starts being deleted'
-        : 'queue: unacked messages expire at the queue maximum (14 d assumed)',
+        ? 'Hard deadline (retention ÷ lag growth rate a) until the broker deletes unread segments, forcing auto.offset.reset into either massive duplicates or a silent data gap.'
+        : 'Queue mode: unacknowledged messages expire once they hit the queue\'s max retention (14 days assumed, matching SQS).',
     },
     {
       label: 'Busiest consumer',
       value: `${fmtUtil(m.utilHot)} · ${m.C_eff} of ${m.C_live} active`,
       tone: m.C_eff === 0 || m.utilHot > 1 + 1e-9 ? 'bad' : m.utilHot >= 0.7 ? 'warn' : 'ok',
-      hint: 'Load of the consumer owning the hottest partition / (1000 / cost)',
+      hint: 'Utilisation of the single busiest consumer (hot-partition traffic ÷ single-thread capacity 1000 / cost ms). Above 100% means that consumer falls behind even if group average CPU looks low; active < live means extra consumers sit idle because C > P.',
     },
     {
       label: 'Last rebalance',
@@ -627,29 +627,29 @@ export function toResult(m: Model): SimulationResult {
           : `no rebalance · in-flight redelivered after ${K.QUEUE_VISIBILITY_S} s`
         : 'none',
       tone: !crashed || !log ? 'neutral' : p.rebalance === 'eager' ? (p.consumers >= 50 ? 'bad' : 'warn') : 'ok',
-      hint: 'Dead partitions wait session.timeout + rebalance; eager also pauses every other consumer for the rebalance',
+      hint: 'Impact of crashing one consumer: its partitions sit unread for session.timeout.ms (missed heartbeats) plus rebalance duration. Eager rebalancing also freezes all healthy consumers during the rebalance; Cooperative leaves healthy partitions running.',
     },
     {
       label: 'Duplicates / loss window',
       value: log && p.commit === 'before' ? `≤${fmtRate(m.dupOrLoss)} lost` : `≤${fmtRate(m.dupOrLoss)} dup`,
       tone: log && p.commit === 'before' ? 'bad' : 'warn',
       hint: log
-        ? 'On a crash: max.poll.records messages (auto: ≈ 5 s of one consumer\'s load). Before-processing loses them; after/auto redeliver them.'
-        : 'Queue: up to one receive batch (10) is redelivered',
+        ? 'Worst-case records affected when a consumer crashes mid-batch (up to max.poll.records, or ~5 s of load under auto-commit). Commit-before loses them (at-most-once); commit-after redelivers them (at-least-once, requiring idempotent writes).'
+        : 'Queue mode: up to one receive batch (10 in-flight messages) reappears for another worker after the 30 s visibility timeout.',
     },
     {
       label: 'At risk if leader dies',
       value: !log ? '0 (managed)' : m.rejected ? 'writes rejected' : fmtMsgs(m.atRiskPotential),
       tone: m.rejected ? 'bad' : m.atRiskPotential > 0 ? 'bad' : 'ok',
       hint: log
-        ? `(R / brokers) × exposure window (${fmtDur(m.exposureS)}). Click Broker cluster to crash one broker; it would be unavailable ~${fmtDur(K.BROKER_DETECT_S + ((p.partitions / p.brokers) * K.ELECT_MS_PER_PART) / 1000)}.`
-        : 'Managed multi-AZ: no producer-visible loss window',
+        ? `Acknowledged messages sitting only on the leader that would vanish if one broker died right now: (produce rate ÷ brokers) × unreplicated window (${fmtDur(m.exposureS)}). Click Broker cluster to simulate a leader crash (~${fmtDur(K.BROKER_DETECT_S + ((p.partitions / p.brokers) * K.ELECT_MS_PER_PART) / 1000)} failover pause).`
+        : 'Managed multi-AZ queue: messages are persisted across zones before ack, so there is no producer-visible loss window.',
     },
     {
       label: 'Replay full window',
       value: m.replayS === null ? 'not possible (consumed = deleted)' : `${fmtDur(m.replayS)} · ${fmtTB(m.storageTB)}`,
       tone: m.replayS !== null && m.replayS > m.retentionS / 2 ? 'warn' : 'neutral',
-      hint: 'R × retention / (C_eff × μ − R); storage = R × size × RF × retention',
+      hint: 'Wall-clock time to rewind and re-read the entire retention window while live traffic keeps arriving: (produce rate × retention) ÷ spare consumer capacity. Storage is total disk across all 3 replicas (rate × msg size × RF × retention).',
     },
   ];
 

@@ -7,6 +7,7 @@ import type {
   TradeoffCriterion,
   TradeoffOption,
 } from '@/components/lab';
+import { HintTerm } from './Simulator';
 
 // ===========================================================================
 // §3 Cloud & open-source comparison: delivery providers and their quotas
@@ -40,12 +41,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Publish quotas are per account per region and vary 100× by region (30,000 msg/s in us-east-1 vs 300 in “all other”
-        regions) <em>(verified)</em>, so a multi-region design that “fails over” a broadcast to a small region hits a wall.
-        SMS is 20 msg/s transactional and 20 promotional by default, with a 1.00 USD default monthly spend limit{' '}
-        <em>(verified)</em>: the first SMS fallback storm stops at the spend limit, silently. Message size 256 KiB default,
-        configurable up to 1 MiB <em>(verified)</em>. FIFO topics: 300 msg/s per message group, 3,000 msg/s or 20 MB/s per
-        topic <em>(verified)</em>. AWS Pinpoint’s engagement features are being retired in favour of AWS End User Messaging{' '}
+        Publish quotas are enforced per AWS account per region and vary 100× by region (30,000 msg/s in us-east-1 vs 300
+        in “all other” regions) <em>(verified)</em>, so failing a broadcast over to a smaller region hits a hard wall
+        immediately. SMS defaults to 20 msg/s transactional and 20 msg/s promotional, with a $1.00 default monthly spend
+        cap <em>(verified)</em>—meaning your first SMS fallback storm silently stops at $1 unless you raise the limit
+        ahead of time. Max message size is 256 KiB by default, configurable up to 1 MiB <em>(verified)</em>. FIFO topics
+        (which provide 5-minute content deduplication and strict ordering) cap at 300 msg/s per message group and 3,000
+        msg/s or 20 MB/s per topic <em>(verified)</em>, and cannot deliver directly to mobile push endpoints. AWS
+        Pinpoint’s engagement features are being retired in favour of AWS End User Messaging{' '}
         <em>(unverified: check dates)</em>.
       </>
     ),
@@ -67,10 +70,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Quotas count recipients, not messages; 50 recipients per message; 10 MB (v1) or 40 MB (v2/SMTP) per message{' '}
-        <em>(verified)</em>. Sandbox until you request production. Bounce and complaint rates drive account review and pause{' '}
-        <em>(thresholds unverified; check the monitoring page)</em>. Maintain your own suppression list as well as the
-        account-level one, because a hard bounce re-sent from a retry is a reputation hit.
+        Quotas count individual recipients rather than emails (an email with 10 recipients consumes 10 units of quota),
+        capped at 50 recipients and 10 MB (v1) or 40 MB (v2/SMTP) per message <em>(verified)</em>. New accounts start in
+        a sandbox until you request production access. High bounce rates (non-existent addresses) or spam complaints
+        trigger an AWS account review and can pause all sending <em>(thresholds unverified; check the monitoring page)</em>
+        . Keep your own suppression list (a blocklist of bad/unsubscribed addresses) alongside SES’s account-level list,
+        because retrying a hard bounce (permanently invalid mailbox) damages your sender reputation and can get password
+        resets blocked.
       </>
     ),
   },
@@ -91,10 +97,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Tier sets included pushes and active devices (Free 500, Basic 200k, Standard 10M devices) <em>(verified)</em>;
-        scheduled push, bulk import and multi-tenancy are Standard only <em>(verified)</em>. Hubs per namespace 100{' '}
-        <em>(verified)</em>. A hub forwards to APNs/FCM, so their per-device and per-project throttles still apply
-        underneath; the hub does not lift them.
+        Pricing tier sets included monthly pushes and active device caps (Free 500, Basic 200k, Standard 10M devices){' '}
+        <em>(verified)</em>; scheduled push, bulk import and multi-tenancy require Standard <em>(verified)</em>. You can
+        create up to 100 hubs per namespace <em>(verified)</em>, which lets you isolate OTPs in a separate hub. Remember
+        that a hub is only a wrapper forwarding to Apple APNs and Google FCM—their underlying per-device and per-project
+        throttles still apply, and Azure cannot lift them for you.
       </>
     ),
   },
@@ -115,11 +122,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Default email limits are tiny (30 per minute / 100 per hour per subscription on custom domains, 5 / 10 on
-        Azure-managed domains) <em>(verified, page updated 2026-09-23)</em>; high volume (1–2M/h) needs a request and a
-        failure rate under 1% <em>(verified)</em>. SMS: toll-free 200/min, short code 6,000/min per number, alphanumeric
-        sender 600/min per resource; 429s are queued, not dropped <em>(verified)</em>. Budget the quota request into the
-        launch plan.
+        Default email quotas are very small (30/min and 100/h per subscription on custom domains, or 5/min and 10/h on
+        Azure-managed domains) <em>(verified, page updated 2026-09-23)</em>; high-volume tiers (1–2M/h) require an
+        explicit quota request and a proven failure rate under 1% <em>(verified)</em>. For SMS, throughput depends on the
+        sender type: toll-free numbers get 200/min, dedicated short codes (5–6 digit numbers) get 6,000/min per number,
+        and alphanumeric sender IDs (brand names like “ACME” instead of a phone number) get 600/min per resource; excess
+        requests that hit 429 are queued rather than dropped <em>(verified)</em>. Build quota lead time into any launch
+        plan.
       </>
     ),
   },
@@ -140,13 +149,15 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        600k messages/min per project (messages, not requests; quota minutes are not clock-aligned); increases of up to 25%
-        via console only if you sustain ≥ 80% for 5 consecutive minutes with &lt; 5% client errors <em>(verified)</em>. Per
-        Android device: 240/min and 5,000/h; collapsible messages: burst 20 per device, refill 1 per 3 minutes, excess
-        delayed not dropped <em>(verified)</em>. Topics: ≤ 2,000 topics per app instance, 3,000 subscribe QPS per project, ≤
-        1,000 concurrent fan-outs per project, and topic fan-out quota is not adjustable <em>(verified)</em>. A per-project
-        quota is why separate projects (OTP vs marketing) is a real isolation lever. TTL maximum 28 days{' '}
-        <em>(unverified)</em>.
+        Default quota is 600k messages/min (~10k/s) per Firebase project, counting individual messages rather than batch
+        HTTP requests, in sliding/non-clock-aligned quota minutes. Self-serve console increases cap at +25% and only
+        unlock if you sustain ≥ 80% usage for 5 consecutive minutes with &lt; 5% client errors <em>(verified)</em>. Per
+        Android device: 240/min and 5,000/h. Collapsible messages (where a newer notification with the same{' '}
+        <code>collapse_key</code> replaces an undelivered older one) are capped at a burst of 20 per device, refilling 1
+        every 3 minutes, with excess delayed rather than dropped <em>(verified)</em>. Topics cap at ≤ 2,000 topics per
+        app instance, 3,000 subscribe QPS per project, and ≤ 1,000 concurrent fan-outs per project—and topic fan-out
+        quota is not adjustable <em>(verified)</em>. Because the main quota is per project, putting OTPs in a separate
+        Firebase project gives true physical quota isolation. Maximum TTL is 28 days <em>(unverified)</em>.
       </>
     ),
   },
@@ -166,10 +177,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        GCP has no first-party SMS/email sender, so the GCP design is lanes (Cloud Tasks queues with per-queue dispatch rate
-        as a built-in per-provider limiter) + FCM + a third-party SMS/email vendor. The per-queue rate limit is the
-        reservation mechanism in managed form. Task-name dedup holds names for a period after deletion{' '}
-        <em>(unverified)</em>.
+        GCP has no first-party SMS or email sender, so the standard GCP architecture pairs lanes in Cloud Tasks with FCM
+        plus a third-party SMS/email vendor. Because each Cloud Tasks queue lets you set an explicit{' '}
+        <code>maxDispatchesPerSecond</code>, the campaign queue itself acts as a managed token bucket capping campaigns at{' '}
+        <code>Q − reserve</code> while the OTP queue dispatches unrestricted. Task-name deduplication rejects duplicate
+        names for a retention window even after the original task finishes <em>(unverified)</em>.
       </>
     ),
   },
@@ -189,9 +201,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Open-source notification orchestration (workflows, preferences, digest, in-app inbox) over your providers. You still
-        own the providers’ quotas and the reservation; the product gives preferences and digests, not isolation. Licence
-        and self-host feature split should be checked before choosing <em>(unverified)</em>.
+        Open-source orchestration layer sitting in front of your providers to handle workflows, user preferences, digest
+        batching (e.g., “one summary email per hour”), and an in-app notification bell. You still own the downstream
+        providers’ quotas and must still build quota reservation; orchestration tools solve product workflows, not
+        provider-level isolation. Check its licence and self-hosted vs commercial feature split before adopting{' '}
+        <em>(unverified)</em>.
       </>
     ),
   },
@@ -211,8 +225,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A small Go push gateway in front of APNs/FCM with configurable workers and queue size. Run separate instances (and
-        separate credentials) per class if you want isolation; it does no dedup.
+        A lightweight Go push gateway sitting directly in front of APNs and FCM with tunable worker concurrency and
+        in-memory queue size. It provides no built-in priority lanes or deduplication, so isolating urgent traffic means
+        deploying a separate Gorush pool with separate provider credentials for transactional sends.
       </>
     ),
   },
@@ -233,10 +248,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Every message is a deliverability decision. Gmail: above 5,000 messages/day to Gmail you need SPF, DKIM and DMARC,
-        one-click unsubscribe (<code>List-Unsubscribe-Post</code>) on marketing mail, and a spam rate below 0.3% (target &lt;
-        0.1%); quota errors return SMTP 4.7.28 and want a ≥ 10 min pause <em>(verified)</em>. Warm new IPs; split
-        transactional and marketing IPs so a campaign complaint spike does not block password resets.
+        Running your own Mail Transfer Agent (MTA) turns every send into a deliverability and reputation problem. Above
+        5,000 emails/day to Gmail, you must publish SPF, DKIM, and DMARC (DNS records proving your server is authorised
+        to send for your domain and messages were not tampered with), include one-click unsubscribe headers (
+        <code>List-Unsubscribe-Post</code>) on marketing mail, and keep user-reported spam below 0.3% (target &lt;
+        0.1%); hitting rate limits returns SMTP 4.7.28 and expects a ≥ 10-minute pause <em>(verified)</em>. Bounce
+        tracking requires VERP (Variable Envelope Return Path—encoding the recipient ID in the bounce address so you know
+        which mailbox failed). Always warm new IPs gradually and isolate transactional vs marketing IP pools so a
+        campaign complaint spike never blocks password resets.
       </>
     ),
   },
@@ -249,11 +268,11 @@ export const matrixFootnote =
 export const noRowNotes: { title: string; text: string }[] = [
   {
     title: 'APNs (no row: not a cloud service, but under every push row)',
-    text: 'HTTP/2 provider API, apns-priority 10 (immediate) vs 5 (power-considerate), apns-collapse-id, apns-expiration, 4 KB payload, and only the last notification stored per device while offline (all unverified: the Apple docs page did not render when the spec was written).',
+    text: 'Apple’s HTTP/2 push gateway sits underneath every iOS push row. Key controls: apns-priority 10 (immediate wake) vs 5 (battery-friendly background delivery), apns-collapse-id (replaces an undelivered notification on-device to hide duplicates), apns-expiration (drops stale alerts if offline), 4 KB payload cap, and storing only the single latest notification while a device is offline (all unverified: Apple’s docs page did not render when the spec was written).',
   },
   {
     title: 'Twilio (no row)',
-    text: 'Per-number-type MPS (long code / 10DLC / toll-free / short code) and a send-queue time limit (unverified: Twilio’s rate-limit page returned 404 when the spec was written). The lesson holds: SMS throughput is bought per sender number, so OTP-over-SMS capacity is a number-provisioning decision.',
+    text: 'SMS throughput is measured in MPS (messages per second) and depends on the sender number type: standard 10-digit long codes / 10DLC (US registered business numbers) are slow, toll-free numbers are medium, and dedicated 5–6 digit short codes are fastest, each with a send-queue time limit (unverified: Twilio’s rate-limit page returned 404 when the spec was written). The design takeaway holds: OTP-over-SMS capacity is a number-provisioning decision, not a worker-scaling decision.',
   },
 ];
 
@@ -268,23 +287,23 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'LLM provider rate limits are the provider quota',
-    text: 'An LLM gateway calling one provider account has RPM/TPM limits that return 429; a batch evaluation job and a user-facing chat share them exactly like a campaign and OTPs share FCM. Separate queues are not enough: reserve quota per class with a token bucket keyed by provider account, or split accounts/projects.',
+    text: 'An LLM gateway calling one model-provider account hits RPM (requests per minute) and TPM (tokens per minute) limits that return HTTP 429; an offline batch evaluation job and a live user chat share that quota exactly like a campaign blast and OTPs share FCM. Separate job queues are not enough: reserve interactive capacity with a token bucket keyed by provider account, or split API keys/projects.',
   },
   {
     concept: 'Batch lane vs interactive lane',
-    text: 'Providers’ asynchronous batch APIs (lower price, hours-scale completion) are the marketing lane; keep interactive traffic off the batch path and never let a backfill drain the interactive budget.',
+    text: 'Model providers’ asynchronous batch APIs (cheaper per token, hours-scale completion) are the marketing lane; keep user-facing interactive traffic off the batch path and never let an eval or backfill job burn the interactive token budget.',
   },
   {
     concept: 'Agents that send notifications',
-    text: 'An agent tool call send_email(to, body) retried after a timeout sends twice. Derive the idempotency key from the agent step (run_id, step_id, tool), not from a UUID generated per call, and mark after the provider accepts, accepting the same irreducible floor.',
+    text: 'An AI agent calling a tool like send_email(to, body) and retrying after a network timeout will email the customer twice. Derive the idempotency key from the agent execution step (run_id, step_id, tool)—never a fresh UUID per retry—and mark sent after provider accept, accepting the same irreducible crash-after-accept duplicate floor.',
   },
   {
     concept: 'Personalised content generation',
-    text: 'LLM-rendered notification copy adds a slow, failure-prone render step before send; render ahead of the blast (cache by segment and template version) so the provider quota, not the model, bounds the broadcast, and give rendered content the same staleness TTL as the send.',
+    text: 'Using an LLM to write personalised notification copy adds a slow, failure-prone render step right before send. Pre-render ahead of the broadcast (cached by user segment and template version) so the provider quota—not model latency—bounds throughput, and attach the same staleness TTL to rendered copy.',
   },
   {
     concept: 'Send/hold decisions are models',
-    text: 'LinkedIn’s ATC decides per member whether to send now, batch into a digest, or switch channel; in AI products that decision layer (ranking, frequency caps, fatigue models) is where notification volume is actually controlled, and its eval is unsubscribe and complaint rate, not CTR alone.',
+    text: 'LinkedIn’s ATC (Air Traffic Controller) decides per member whether to send now, fold into a digest, or switch channels. In AI-driven products, that ranking and fatigue-control layer is what actually governs notification volume—and its real evaluation metrics are unsubscribe and spam-complaint rates, not click-through rate (CTR) alone.',
   },
 ];
 
@@ -377,18 +396,26 @@ export const flaws: DesignFlaw[] = [
     category: 'Priority isolation',
     comment: (
       <>
-        SQS hands each worker the oldest messages it can find, up to 10 per receive. Sorting those 10 by priority changes the
-        order of 10 messages; it does not move a login code past the 2 million campaign messages enqueued before it. At 10k
-        sends/s a 2M-user campaign puts every login code ~200 s behind, past a 60 s code TTL, and users who retry login
-        create more codes behind the same backlog. Scaling on queue depth makes it worse: depth is huge, workers max out, and
-        they all hit the provider quota.
+        This is{' '}
+        <HintTerm
+          as="span"
+          label="pseudo-priority"
+          hint="Attaching a priority attribute to jobs in a single FIFO queue and sorting each small receive batch—it only reorders 10 messages at a time and cannot jump a million-message backlog."
+          className="text-zinc-200"
+        />
+        . SQS hands each worker up to 10 of the oldest messages it can grab. Sorting those 10 messages only reorders 10
+        items—it cannot pull a login code past 2 million campaign jobs enqueued ahead of it. At 10k sends/s, a 2M-user
+        campaign traps every OTP ~200 s behind the wall (more than 3× past a 60 s code TTL), and locked-out users click
+        “resend”, stacking even more OTPs behind the same backlog. Autoscaling workers on queue depth makes it worse:
+        depth spikes, all 400 workers spin up, and they hammer the provider into 429 throttling.
       </>
     ),
     fix: (
       <>
-        Separate queues per class (transactional, campaign; optionally bulk/digest), each with its own worker pool so
-        campaign workers cannot starve OTP workers. Alarm on <em>age of oldest message</em> per lane against that lane’s
-        deadline (OTP: 10 s; campaign: 30 min), not on depth.
+        Split into separate physical queues per traffic class (transactional vs campaign, plus optional bulk/digest),
+        each with its own dedicated worker pool so campaign work can never starve OTP workers. Alert on{' '}
+        <em>age of the oldest message</em> per lane against that lane’s deadline (e.g., OTP &gt; 10 s; campaign &gt; 30
+        min), rather than raw queue depth.
       </>
     ),
   },
@@ -399,19 +426,26 @@ export const flaws: DesignFlaw[] = [
     category: 'Provider quota',
     comment: (
       <>
-        The quota is per Firebase project and counts messages, and the comparison uses the <em>average</em>. A 4M-user
-        campaign at our sender concurrency attempts ~16k/s against a 10k/s quota; ~40% of calls get 429{' '}
-        <code>QUOTA_EXCEEDED</code> until the next minute, and the provider does not know a login code from a coupon.
-        Separate queues will not help, because they share this quota. The “20× average” headroom is what lets campaigns be
-        sent fast, which is exactly what consumes it.
+        FCM enforces its 600k/min (~10k/s) quota per Firebase project across all message types, and sizing against the{' '}
+        <em>average</em> send rate hides bursts. During a 4M-user campaign, marketing workers push ~16k/s of attempts
+        against the 10k/s ceiling, so ~40% of every API call gets HTTP 429 <code>QUOTA_EXCEEDED</code> until the next
+        minute—and FCM cannot tell a login OTP from a coupon. Even after splitting queues, both lanes drain the same
+        project quota. That “20× average” headroom is precisely what lets campaigns burst fast enough to drown OTPs.
       </>
     ),
     fix: (
       <>
-        Put a per-provider token bucket in front of every send with a reserved share for transactional traffic (OTP first;
-        campaign capped at Q − reserve), or move OTP to its own Firebase project so the quota is physically separate.
-        Request quota increases ahead of large campaigns (console increases are capped at +25%), honour 429 with backoff in
-        the campaign lane only, and fail OTP over to SMS when push is throttled.
+        Put a{' '}
+        <HintTerm
+          as="span"
+          label="provider quota reserve"
+          hint="A per-provider token bucket holding back a guaranteed slice of Q exclusively for transactional traffic, capping campaigns at Q − reserve (or physically splitting into separate provider projects)."
+          className="text-zinc-200"
+        />{' '}
+        in front of every send (OTPs take priority; campaigns cap at <code>Q − reserve</code>), or move OTPs onto their
+        own Firebase project for hard physical isolation. Request quota increases weeks before major launches (console
+        increases cap at +25%), honour 429s with backoff/<code>Retry-After</code> in the campaign lane only, and fall
+        back OTPs to SMS if push is throttled.
       </>
     ),
   },
@@ -422,20 +456,29 @@ export const flaws: DesignFlaw[] = [
     category: 'Idempotency',
     comment: (
       <>
-        The UUID is created inside the API, so the dedup only catches SQS redelivery of the <em>same job</em>. The duplicates
-        users see come from upstream: the identity service retries a POST after a timeout, or a marketer clicks “send” twice
-        an hour apart; each creates a new UUID and the 24 h window is useless. Also, the Redis record is written after the
-        provider call (it has to be, or a crash loses the message), so a crash between send and write still duplicates: say
-        that floor out loud.
+        Because the API generates a fresh random UUID on every POST, Redis dedup only catches SQS redelivering the exact{' '}
+        <em>same queued job</em>. The duplicates users actually complain about come from upstream: the identity service
+        retries a POST after a 5 s timeout, or a marketer clicks “send campaign” twice an hour apart. Each call gets a
+        brand-new UUID, so the 24-hour Redis lookup always misses. In addition, the Redis key is written{' '}
+        <em>after</em> the provider call (writing before would risk silently losing messages on crash), leaving an
+        irreducible{' '}
+        <HintTerm
+          as="span"
+          label="post-send duplicate floor"
+          hint="The small fraction of duplicates caused by a worker crashing after APNs/FCM accepted the send but before the worker recorded the dedup mark in Redis/DB."
+          className="text-zinc-200"
+        />{' '}
+        that the RFC should state explicitly.
       </>
     ),
     fix: (
       <>
-        Accept a caller-supplied <code>Idempotency-Key</code> and derive one when absent:{' '}
-        <code>hash(user_id, event_id or campaign_id, channel, template_version)</code>. Store the API response by key
-        (Stripe-style) so retries return the original result. Size the window from the longest legitimate re-trigger gap; for
-        OTPs use an atomic claim with a lease longer than the retry chain. Dedup the funnel separately by{' '}
-        <code>(notification_id, event_type)</code>, because provider webhooks are also at-least-once.
+        Accept a caller-supplied <code>Idempotency-Key</code> and derive a deterministic fallback when absent:{' '}
+        <code>hash(user_id, event_id or campaign_id, channel, template_version)</code>. Cache the API response by key
+        (Stripe-style) so upstream retries get the original result without re-enqueueing. Set the dedup TTL longer than
+        the longest realistic re-trigger gap; for OTPs use an atomic claim with a lease longer than the retry chain
+        (extended via heartbeats). Deduplicate the analytics funnel separately by{' '}
+        <code>(notification_id, event_type)</code> because provider webhooks are also delivered at-least-once.
       </>
     ),
   },
@@ -446,17 +489,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Scheduling / freshness',
     comment: (
       <>
-        Every campaign held overnight in a time zone is released at 08:00:00 local, so a 20M-user zone becomes a 20M-message
-        blast at one instant. With 8k/s of campaign quota after the OTP reserve, the last user receives the 08:00 message
-        around 08:42, while the same minute is peak morning login, so the wave competes with OTPs for the provider. There is
-        also no expiry: a “flash sale ends at 09:00” delayed past 09:00 is still sent.
+        Holding every overnight promotional push in a time zone and releasing all of them at <code>08:00:00</code> local
+        creates a self-inflicted 20M-message stampede in one second. With 8k/s of campaign quota left after the OTP
+        reserve, the last user does not receive their “good morning” push until ~08:42—and that wave collides directly
+        with peak morning logins competing for the same provider. Worse, there is no expiry check: a “flash sale ends at
+        09:00” message stuck past 09:00 still delivers late and drives spam complaints.
       </>
     ),
     fix: (
       <>
-        Schedule the release across the user’s preferred window (e.g. 08:00–10:00, hashed by user id) at a rate the reserved
-        quota supports; give every campaign a staleness TTL and drop, not send, past it; apply a per-user frequency cap and
-        collapse superseded messages (<code>collapse_key</code> / <code>apns-collapse-id</code>).
+        Spread quiet-hours releases across a multi-hour morning window (for example <code>08:00–10:00</code>, hashed
+        deterministically by <code>user_id</code>) paced to fit inside <code>Q − reserve</code>. Attach a staleness TTL
+        to every promotional campaign and drop messages past it rather than delivering late, enforce per-user frequency
+        caps, and set provider collapse keys (<code>collapse_key</code> / <code>apns-collapse-id</code>) so superseded
+        updates overwrite older ones on-device.
       </>
     ),
   },
@@ -485,7 +531,7 @@ export const estimate: EstimationExercise = {
       unit: 'msgs/s',
       answer: 83_333,
       tolerance: 1.2,
-      hint: '50M ÷ 600 s. Compare with the quota.',
+      hint: '50M ÷ 600 s. Compare that rate with the 10,000/s FCM project quota.',
     },
     {
       id: 'duration',
@@ -493,7 +539,7 @@ export const estimate: EstimationExercise = {
       unit: 'minutes',
       answer: 111,
       tolerance: 1.3,
-      hint: 'Campaign gets 10,000 − 2,500 = 7,500/s.',
+      hint: 'After reserving 2,500/s for OTPs, the campaign gets 10,000 − 2,500 = 7,500/s. Divide 50M by 7,500/s, then convert to minutes.',
     },
     {
       id: 'inflight',
@@ -501,7 +547,7 @@ export const estimate: EstimationExercise = {
       unit: 'in-flight',
       answer: 600,
       tolerance: 1.3,
-      hint: 'Little’s law: rate × latency = 7,500 × 0.08 s.',
+      hint: 'Little’s law (concurrency = throughput × latency): 7,500 msgs/s × 0.08 s.',
     },
     {
       id: 'otpwait',
@@ -509,7 +555,7 @@ export const estimate: EstimationExercise = {
       unit: 'seconds',
       answer: 4_920,
       tolerance: 1.5,
-      hint: 'Enqueue takes 50M ÷ 500k = 100 s. Backlog grows at 500k + 2k − 10k per second. Divide the peak by 10k/s.',
+      hint: 'Enqueue takes 50M ÷ 500k = 100 s. Backlog grows at (500k + 2k − 10k)/s. Divide the peak backlog by the 10k/s drain rate.',
     },
     {
       id: 'dups',
@@ -517,32 +563,35 @@ export const estimate: EstimationExercise = {
       unit: 'pushes',
       answer: 100_000,
       tolerance: 1.3,
-      hint: '0.2% × 50M. Dedup cannot catch these if the mark is written after the send.',
+      hint: '0.2% × 50M. Send-time dedup cannot catch these if the dedup mark is written after the provider accepts.',
     },
   ],
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Required rate <code>50,000,000 ÷ 600 = 83,333/s</code>, i.e. <strong>8.3× the default quota</strong>. Console
-        increases are at most +25% (to 12,500/s), so “10 minutes” needs a quota request weeks ahead or is not feasible; say
-        so in the interview.
+        Required rate: <code>50,000,000 ÷ 600 s = 83,333/s</code>, which is <strong>8.3× the default FCM quota</strong>.
+        Self-serve console increases cap at +25% (12,500/s), so a 10-minute SLA requires a formal quota increase weeks
+        ahead—or pushing back on product in the interview.
       </li>
       <li>
-        Duration: <code>50M ÷ 7,500 = 6,667 s ≈ 111 min</code>. With a +25% increase (12,500/s, campaign 10,000/s): 83 min.
-        Options: segment the audience (the live-event fans first), collapse per device, accept a 2 h tail, or drop past a
-        staleness TTL.
+        Actual duration: <code>50M ÷ 7,500/s = 6,667 s ≈ 111 min</code> (or ~83 min after a +25% console bump to 12,500/s
+        giving 10,000/s for campaigns). Your levers are audience segmentation (send to active live-event fans first),
+        per-device collapse keys, accepting a ~2-hour tail, or dropping messages past a staleness TTL.
       </li>
       <li>
-        Concurrency: <code>7,500 × 0.08 = 600</code> in-flight calls (HTTP/2 multiplexing makes this a handful of
-        connections). Workers are not the bottleneck; more workers only produce more 429s.
+        Concurrency via Little’s law (in-flight requests = rate × latency): <code>7,500 × 0.08 s = 600</code>{' '}
+        simultaneous HTTP calls. Because HTTP/2 multiplexes hundreds of concurrent streams over a single TCP connection,
+        a tiny worker fleet handles this easily—adding more workers only increases 429 rejections.
       </li>
       <li>
-        Old design: <code>t_e = 100 s</code>; backlog <code>(500,000 + 2,000 − 10,000) × 100 = 49.2M</code>; wait{' '}
-        <code>49.2M ÷ 10,000 = 4,920 s ≈ 82 min</code>. Every OTP issued in the window expires.
+        Old shared-FIFO design: enqueuing takes <code>t_e = 50M ÷ 500k = 100 s</code>; peak backlog is{' '}
+        <code>(500,000 + 2,000 − 10,000) × 100 = 49.2M</code> messages; wait is{' '}
+        <code>49.2M ÷ 10,000 = 4,920 s ≈ 82 min</code>. Every OTP issued during the blast expires long before delivery.
       </li>
       <li>
-        Duplicates: <code>0.002 × 50M = 100,000</code> users get it twice: the irreducible floor of mark-after-send. Lower it
-        with fewer crashes (graceful drain on deploy) and per-device collapse keys, not with a longer dedup window.
+        Post-send duplicates: <code>0.002 × 50M = 100,000</code> users receive the push twice—the irreducible floor of
+        mark-after-send. You reduce it by preventing mid-flight crashes (graceful worker drain during deploys) and
+        setting on-device collapse keys, not by extending the Redis dedup TTL.
       </li>
     </ol>
   ),
@@ -565,32 +614,32 @@ export const drills: DefendExercise[] = [
         criterion: 'Find the shared resource',
         midLevel: '“Add more OTP workers.”',
         signal:
-          'Both lanes call the same FCM project / APNs key; the campaign saturates the provider quota; 429s land on OTP calls in proportion to their share of attempts.',
+          'Recognises that both worker pools still hit the same FCM project / APNs credential; the campaign saturates the shared provider quota, and the provider hands out HTTP 429s uniformly across all callers, including OTPs.',
         redFlag: '“Raise the OTP retry count.”',
       },
       {
         criterion: 'Quantify',
         signal:
-          'Acceptance p = Q ÷ (campaign attempts + OTP attempts); with immediate retries the OTP failure is (1 − p)^n; with backoff the p99 latency exceeds the TTL.',
+          'Shows acceptance probability p = Q ÷ (campaign attempts + OTP attempts); under immediate retries OTP failure is (1 − p)^n, while under backoff the retry chain stretches p99 past the OTP TTL.',
       },
       {
         criterion: 'Fix at the quota',
         signal:
-          'Token bucket per provider with OTP reserved and campaign capped at Q − reserve, or a separate provider project/credential for transactional; the campaign lane honours Retry-After.',
+          'Adds a per-provider token bucket reserving quota for OTPs (capping campaigns at Q − reserve), or splits OTPs onto a separate provider project/credential; campaign workers back off and honour Retry-After.',
       },
       {
         criterion: 'Fallback and priority hints',
         signal:
-          'SMS fallback after N s without a delivery receipt, with dedup so the user does not get two codes; APNs priority 10 for OTP.',
+          'Adds an SMS fallback after N seconds without a delivery receipt (keyed deterministically so the user does not receive two codes), and sets provider priority hints like APNs apns-priority 10 for OTPs.',
       },
       {
         criterion: 'Observability',
         signal:
-          'Per-lane 429 rate and OTP end-to-end latency SLO (request → provider accept), alarmed separately from campaign metrics.',
+          'Tracks per-lane 429 rate and an OTP end-to-end latency SLO (API request → provider accept), alerted separately from campaign throughput metrics.',
       },
     ],
     modelAnswer:
-      'The shared resource is the provider quota. Reserve it with a limiter or split projects; campaign retries back off and honour Retry-After; alert on OTP accept latency; add a fallback channel with a derived key (user, otp_request_id) so push and SMS do not both deliver the same code twice.',
+      'Queue isolation did not isolate the downstream provider quota: both pools hit one FCM/APNs project, so campaign attempts triggered 429s on OTP calls even with an empty OTP queue. Fix it at the quota with a per-provider token bucket reserving peak OTP rate (capping campaigns at Q − reserve) or move OTPs to a dedicated provider project; make campaign workers back off and honour Retry-After; alert on OTP accept latency and per-lane 429s; and add an SMS fallback keyed by (user, otp_request_id) so push and SMS do not deliver duplicate codes.',
   },
   {
     id: 'mastery-06-notification-system-exactly-once-notifications',
@@ -605,31 +654,33 @@ export const drills: DefendExercise[] = [
         criterion: 'Name the hops',
         midLevel: '“Use SQS FIFO exactly-once.”',
         signal:
-          'Producer → API → queue → worker → provider → device, and provider → webhook → analytics; each is at-least-once or at-most-once by configuration.',
+          'Walks every hop—producer → API → queue → worker → provider → device, plus provider → webhook → analytics—noting that each boundary is at-least-once or at-most-once, never end-to-end exactly-once.',
         redFlag: '“Kafka exactly-once covers it.”',
       },
       {
         criterion: 'Key derivation',
         midLevel: '“UUID per message.”',
         signal:
-          'Idempotency key from the business event (receipt_id, channel), accepted from callers and stored with the response.',
+          'Derives the idempotency key from the business event (e.g., receipt_id + channel), accepts caller-supplied keys, and caches the API response so upstream retries are harmless.',
       },
       {
         criterion: 'Placement and floor',
         signal:
-          'Mark-after-send: no loss, duplicate floor = crash after provider accept. Claim-with-lease: no concurrent copies but needs lease > retry chain. No atomic commit with APNs/SES, so “exactly once” is impossible end to end; collapse keys reduce what the user sees.',
+          'Contrasts mark-after-send (zero silent loss, tiny duplicate floor when a worker crashes right after provider accept) vs claim-before-send with lease (blocks concurrent copies, requires lease > retry chain via heartbeats, risks loss if crash happens mid-claim). Explains that you cannot commit atomically with APNs/SES, and uses provider collapse keys to hide duplicates on-device.',
       },
       {
         criterion: 'Count-time dedup',
-        signal: 'Funnel counts dedup by (notification_id, event_type); delivered ≠ displayed.',
+        signal:
+          'Deduplicates analytics funnel events separately by (notification_id, event_type) because provider webhooks retry too, and notes that “delivered” at the provider does not prove the user saw it.',
       },
       {
         criterion: 'Product framing',
-        signal: 'Offers “effectively once” with a measured duplicate rate and an in-app receipts list as the source of truth.',
+        signal:
+          'Proposes “effectively once” with a tracked duplicate rate (e.g., < 0.05%) backed by an in-app receipts history screen as the authoritative source of truth.',
       },
     ],
     modelAnswer:
-      'Derived key; mark-after-send for receipts (prefer a duplicate to a loss); lease plus heartbeat; a reconciliation job comparing the receipts table with the send log to re-send gaps (zero) and measure duplicates (twice); funnel dedup.',
+      'End-to-end exactly-once is impossible because you cannot run an atomic transaction across your database and APNs/SES. Use a deterministic key derived from (receipt_id, channel), mark-after-send for receipts (a rare duplicate receipt is far safer than a missing one), heartbeat queue leases longer than the retry chain, run a reconciliation job comparing the receipts table against the send log to catch any missed sends and measure the duplicate floor, deduplicate funnel webhooks by (notification_id, event_type), and treat an in-app receipts page as the source of truth.',
   },
   {
     id: 'mastery-06-notification-system-buy-not-build',
@@ -644,31 +695,32 @@ export const drills: DefendExercise[] = [
         criterion: 'Requirements first',
         midLevel: '“Kafka scales.”',
         signal:
-          'Volume is ~2.3/s average; the hard problems are preferences, digests, unsubscribe, deliverability and idempotency, not throughput.',
+          'Does the math first: 200k/day is ~2.3 msgs/s average; the actual engineering pain is user preferences, digests, unsubscribe compliance, email deliverability, and idempotency—not raw broker throughput.',
       },
       {
         criterion: 'Buy the transport',
         signal:
-          'SES/SendGrid/Postmark + SNS/FCM, or an orchestration product (Knock, Courier, Novu), behind a thin internal API.',
+          'Buys managed delivery (SES/SendGrid/Postmark + SNS/FCM) or a managed orchestration layer (Knock, Courier, Novu) behind a thin internal API rather than operating Kafka and custom gateways.',
         redFlag: '“Self-hosted MTA.”',
       },
       {
         criterion: 'Own what matters',
         signal:
-          'Preference model, frequency caps, derived idempotency keys, suppression lists, template versioning, audit of security messages.',
+          'Keeps domain ownership in-house: user preference tables, frequency caps, derived idempotency keys, bounce/unsubscribe suppression lists, versioned templates, and an audit log of security alerts.',
       },
       {
         criterion: 'Deliverability',
         signal:
-          'Gmail bulk-sender rules (> 5,000/day: SPF+DKIM+DMARC, one-click unsubscribe, spam < 0.3%); split transactional and marketing streams/IPs so a digest complaint spike cannot block password resets.',
+          'Calls out Gmail’s bulk-sender rules (> 5,000 emails/day require SPF/DKIM/DMARC DNS auth, one-click unsubscribe, and spam rate < 0.3%) and isolates transactional vs marketing streams/IPs (separate SES configuration sets) so digest complaints never block password resets.',
       },
       {
         criterion: 'Revisit trigger',
-        signal: 'Multi-channel routing logic or per-user ML send-time optimisation (ATC-style) becomes core product.',
+        signal:
+          'Defines a clear build trigger: revisit in-house orchestration only when complex multi-channel routing or per-user ML send-time optimisation (LinkedIn ATC-style) becomes a core product differentiator.',
       },
     ],
     modelAnswer:
-      'A thin service on Postgres + SQS (two queues), SES with separate configuration sets for transactional and marketing, a vendor for push/SMS, derived keys, suppression and preference tables; revisit at multi-channel orchestration needs.',
+      'At ~2.3 msgs/s average, a Kafka notification platform is pure ops overhead solving the wrong problem. Build a thin internal service on Postgres + two SQS queues (transactional vs digest), send through SES with separate configuration sets/IPs for security emails vs digests plus a managed push/SMS vendor, and invest engineering time in derived idempotency keys, preference/suppression tables, and Gmail deliverability compliance (SPF/DKIM/DMARC, one-click unsubscribe). Revisit custom orchestration only if multi-channel ML routing becomes core product.',
   },
 ];
 
@@ -691,25 +743,27 @@ export const mcq: MultipleChoiceExercise = {
       id: 'inflate',
       text: 'Webhook retries can inflate delivered above sent.',
       correct: true,
-      explanation: 'Provider callbacks are at-least-once; count by distinct (notification_id, event_type).',
+      explanation:
+        'Provider callbacks are delivered at-least-once—if your webhook endpoint times out or returns 5xx, the provider retries and raw inserts double-count. Deduplicate by distinct (notification_id, event_type).',
     },
     {
       id: 'send-dedup',
       text: 'Send-time dedup in the worker also fixes the funnel count.',
       explanation:
-        'Wrong: send dedup prevents a second send; it cannot stop the provider redelivering a callback for the one send.',
+        'Wrong: send-time dedup stops your worker from calling APNs/FCM twice, but it cannot stop the provider from sending two delivery webhooks for that single accepted message.',
     },
     {
       id: 'seen',
       text: 'A push “delivered” event means the user saw the notification.',
       explanation:
-        'Wrong: it means the provider accepted or the device received it; collapsed or coalesced messages may never display.',
+        'Wrong: it only confirms the provider accepted or the OS received the payload; collapsed, throttled, or muted notifications may never appear on screen.',
     },
     {
       id: 'cost',
       text: 'Duplicate sends that slipped past dedup should be counted once in sent but once per send in cost reports.',
       correct: true,
-      explanation: 'The funnel measures users reached; cost and quota measure attempts.',
+      explanation:
+        'The product funnel measures unique users reached, whereas billing and provider-quota reports must count every billable send attempt.',
     },
   ],
 };

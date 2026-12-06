@@ -582,39 +582,39 @@ export function toResult(m: Model): SimulationResult {
       label: 'Double bookings',
       value: `${fmtRate(m.dblRate)}/s · ${fmtRate(m.doubleTotal)} by sell-out${m.oversold > 0 ? ` · ${fmtRate(m.oversold)} oversold via partner` : ''}`,
       tone: m.dblRate > 0 || m.oversold > 0 ? 'bad' : 'ok',
-      hint: 'holds/s × P(double sale); partner oversold = partner rate × sync lag − buffer',
+      hint: 'Seats sold to more than one buyer. Direct double sales = holds/s × P(double sale) when no DB guard blocks concurrent writes or Redis leases overrun; partner oversold = partner sales rate × sync lag − stop-sell buffer.',
     },
-    { label: 'Reserve outcomes', value: outcomeValue, tone: m.loss < 0.05 ? 'ok' : m.loss < 0.5 ? 'warn' : 'bad', hint: 'loss = 1 − (1 − e^(−m))/m, m = λ·T/K' },
+    { label: 'Reserve outcomes', value: outcomeValue, tone: m.loss < 0.05 ? 'ok' : m.loss < 0.5 ? 'warn' : 'bad', hint: 'Share of buyers who lose a race on a contended seat and see "seat taken" (plus buyers who lose a seat at payment after a Redis lease overrun caught by a DB unique index). Formula: loss = 1 − (1 − e^(−m))/m where m = λ·T/K is attempts per seat per transaction window.' },
     {
       label: 'DB load',
       value: `${fmtRate(m.attempts)}/s · ${m.rho >= 1 ? '>100% (saturated)' : fmtPct(m.rho)}${m.amp > 1.05 ? ` (×${m.amp.toFixed(1)})` : ''}`,
       tone: m.rho < 0.7 ? 'ok' : m.rho < 1 ? 'warn' : 'bad',
-      hint: 'attempts = admitted × amplification × (1 + timeout retries); load = attempts ÷ C',
+      hint: 'Total DB reserve transactions/s after seat-taken retries and 3 s timeout retries. Load = attempts ÷ DB capacity C; once ≥100%, requests queue and time out even if you add more API pods.',
     },
-    { label: 'Lock wait p99 / queue lag', value: lockValue, tone: lockTone, hint: 'M/M/1 per hot row: T + wait·ln 100; single writer: backlog ÷ 500/s' },
+    { label: 'Lock wait p99 / queue lag', value: lockValue, tone: lockTone, hint: 'Time buyers wait behind other transactions on the same row (FOR UPDATE head-row convoy, modeled as M/M/1: T + wait·ln 100, capped at >5 s) or async "pending" backlog delay behind a single-writer queue (backlog ÷ 500 commands/s).' },
     {
       label: 'Client timeouts',
       value: `${fmtPct(m.pTimeout)} · ${fmtRate(m.dupHolds)}/s duplicate holds`,
       tone: m.pTimeout === 0 && m.dupHolds === 0 ? 'ok' : m.pTimeout < 0.01 && m.dupHolds === 0 ? 'warn' : 'bad',
-      hint: 'requests slower than 3 s are retried once; without an idempotency key the retry creates a second hold',
+      hint: 'Fraction of reserve calls slower than the 3 s client timeout that trigger an automatic retry. Without an API idempotency key, a late-committing first call plus its retry creates a ghost duplicate hold nobody pays for.',
     },
     {
       label: 'Dead holds at sell-out',
       value: m.dbDown ? 'n/a (DB down)' : `${fmtRate(m.deadAtFull)} seats (${fmtPct(dead)}) · back after ${fmtDur(m.resS)}`,
       tone: m.delayS > p.ttlMin * 60 ? 'bad' : m.delayS === 0 && dead < 0.2 ? 'ok' : 'warn',
-      hint: 'dead holds = hold rate × (1 − c) × (TTL + expiry delay)',
+      hint: 'Seats trapped in abandoned carts or duplicate holds when inventory first appears sold out. Formula: dead holds = hold rate × (1 − conversion c) × (TTL + expiry delay); lazy expiry makes expiry delay = 0.',
     },
     {
       label: 'Time to sell',
       value: m.dbDown ? 'n/a (DB down)' : `first sold-out ${fmtDur(m.tFull)} · 99% sold ${fmtDur(m.t99)}`,
       tone: m.t99 < 3600 ? 'ok' : m.t99 < 21_600 ? 'warn' : 'bad',
-      hint: 'first sold-out = N ÷ hold rate; 99% = + ln 100 / ln(1/(1 − c)) release waves × (TTL + delay)',
+      hint: 'First sold-out = N ÷ hold rate (when all seats are initially held, including abandoned carts). Time to 99% actually sold adds k = ln 100 / ln(1/(1 − c)) release waves × (TTL + expiry delay) as abandoned holds return.',
     },
     {
       label: 'Waiting room',
       value: p.waitingRoom ? `wait ${fmtDur(m.queueWait)} · ${fmtRate(m.queuedForNothing)} queued past inventory` : 'off',
       tone: !p.waitingRoom ? 'neutral' : m.queueWait > 3600 || m.queuedForNothing > 10 * p.N ? 'bad' : m.queueWait > 900 ? 'warn' : 'ok',
-      hint: 'wait = (λ − W) × 600 s ÷ W; queued past inventory = λ × 600 s − N ÷ c',
+      hint: 'Estimated queue wait for the last fan in the 10-min burst: (arrival λ − release W) × 600 s ÷ W. Queued past inventory = total burst arrivals − N ÷ c (people waiting for seats that cannot possibly reach them).'
     },
   ];
   return { nodes, edges, metrics, events: m.events };

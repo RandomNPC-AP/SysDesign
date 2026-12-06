@@ -922,47 +922,47 @@ function toResult(m: Model): SimulationResult {
       label: 'Hit ratio (steady)',
       value: fmtPct(m.steadyHit),
       tone: m.steadyHit >= 0.9 ? 'ok' : m.steadyHit >= 0.7 ? 'warn' : 'bad',
-      hint: 'Request-weighted, before the event; L1 hits count as hits. Hot keys are ~always present; tail keys read less than once per TTL are mostly absent, and keys outside cache memory never hit.',
+      hint: 'Share of all read requests served from cache (including per-host L1) before any failure or mass-expiry event. Hot keys stay warm continuously; tail keys read less than once per TTL usually miss; keys outside the cache memory slice always go to the DB.',
     },
     {
       label: 'DB load (steady)',
       value: `${fmtRate(m.steadyDemand)}/s · ${fmtPct(steadyUtil, 0, true)}`,
       tone: tone(steadyUtil, 0.7, 1),
-      hint: 'Misses × duplicate fills + writes, at the converged fill time',
+      hint: 'Baseline queries/s hitting the primary DB before the event: cache misses (multiplied by any duplicate stampede fills per miss) plus write QPS, evaluated once DB latency and herd size stabilize.',
     },
     {
       label: 'Peak DB demand',
       value:
         peakUtil >= 50 ? '≥50× capacity' : `${fmtRate(m.peakDemand)}/s · ${fmtPct(peakUtil, 0, true)}`,
       tone: tone(peakUtil, 0.7, 1),
-      hint: `Max over the ${K.T_END} s timeline (event at t = ${K.T_EVENT})`,
+      hint: `Highest DB query rate reached during the ${K.T_END} s timeline after the t = ${K.T_EVENT} s node reboot or mass-expiry event. Demand above 100% of C_db exceeds database capacity and causes timeouts.`,
     },
     {
       label: 'Errors (timeouts)',
       value: m.errorsTotal < 0.5 ? '0' : fmtCount(m.errorsTotal),
       tone: m.errorsTotal < 0.5 ? 'ok' : errFrac < 0.001 ? 'warn' : 'bad',
-      hint: `Requests over DB or cache-node capacity across the run (${fmtPct(errFrac)} of reads). Not retried.`,
+      hint: `Total read requests that timed out across the ${K.T_END} s run because either the primary DB exceeded C_db or a hot cache shard exceeded its per-node ops ceiling (${fmtPct(errFrac)} of reads). Clients do not retry here.`,
     },
     {
       label: 'Recovery',
       value: !m.hasEvent ? 'no event' : m.recoveryS === null ? '>110 s (not recovered)' : `${m.recoveryS} s`,
       tone: !m.hasEvent ? 'neutral' : m.recoveryS === null ? 'bad' : tone(m.recoveryS, 10, 60),
-      hint: 'Back to 95% of the pre-event hit ratio with DB < 100%. Fail a cache node or turn on mass expiry to create an event.',
+      hint: `Seconds after the t = ${K.T_EVENT} s event until the cache warms back to 95% of its pre-event hit ratio and DB demand drops below 100% of C_db. Click a cache node to fail it or toggle mass expiry to trigger an event.`,
     },
     {
       label: 'Herd on hottest key',
       value: `${fmtCount(m.dup1)}×${m.dup1Peak > m.dup1 * 1.05 ? ` (peak ${fmtCount(m.dup1Peak)}×)` : ''}`,
       tone: m.dup1 <= 2 ? 'ok' : m.dup1 <= 50 ? 'warn' : 'bad',
-      hint: `Duplicate DB fills per miss of key #1 (${fmtRate(m.lambda1Cache)}/s at the cache tier × ${Math.round(m.steadyL * 1000)} ms fill)`,
+      hint: `How many identical DB queries fire for a single miss on key #1 (1 + λ·L: ${fmtRate(m.lambda1Cache)}/s reaching the cache tier × ${Math.round(m.steadyL * 1000)} ms fill time). Single-flight caps this at app host count; a global lease caps it at 1.`,
     },
     hot
       ? {
           label: 'Hottest cache node',
           value: `${hot.id} · ${fmtPct(hot.util, 0, true)}`,
           tone: tone(hot.util, 0.8, 1),
-          hint: 'Single-key reads land on one shard',
+          hint: 'Utilization of the busiest surviving cache shard. Because one key hashes to one shard, a celebrity key can saturate a single node while other shards stay idle—adding more shards will not split one key.',
         }
-      : { label: 'Hottest cache node', value: '— (all down)', tone: 'bad' },
+      : { label: 'Hottest cache node', value: '— (all down)', tone: 'bad', hint: 'Every cache shard is down, so all read traffic bypasses the cache tier and hits the primary DB directly.' },
     {
       label: 'Stale reads',
       value: `${fmtRate(m.staleReads)}/s · max age ${fmtSeconds(m.maxStaleAgeS)}${m.staleRare ? ' (rare)' : ''}`,
@@ -974,7 +974,7 @@ function toResult(m: Model): SimulationResult {
           : m.maxStaleAgeS <= 60
             ? 'warn'
             : 'bad',
-      hint: `Reads of a value older than the latest committed write (steady state). ${fmtPct(m.staleWritesPct)} of writes leave a stale value behind.`,
+      hint: `Steady-state analytical estimate of reads returning a value older than the latest DB commit—caused by TTL windows, set-after-delete races, out-of-order writes, failed deletes, L1 TTL, or CDC lag (not DB replication lag). ${fmtPct(m.staleWritesPct)} of writes leave a stale copy behind.`,
     },
   ];
   return { nodes, edges, metrics, events: m.events };

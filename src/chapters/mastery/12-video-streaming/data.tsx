@@ -9,6 +9,151 @@ import type {
 } from '@/components/lab';
 
 // ===========================================================================
+// §0 Follow one video & How the mechanics work
+
+export interface FollowStep {
+  step: string;
+  stage: string;
+  title: string;
+  detail: string;
+  metric: string;
+}
+
+export const followSteps: FollowStep[] = [
+  {
+    step: '01',
+    stage: 'Ingest',
+    title: 'Resumable multipart upload',
+    detail:
+      'Creator uploads 2-hour vid_704 (10.8 GB at 12 Mbps) in 8 MiB chunks straight to object storage via pre-signed URLs; cell handoffs resume from the last committed part instead of byte 0.',
+    metric: '~1,290 parts · ≤10,000 S3 cap',
+  },
+  {
+    step: '02',
+    stage: 'Pipeline',
+    title: 'SVE-style GOP split on arrival',
+    detail:
+      'Before the upload finishes, the preprocessor slices arriving bytes at keyframe (GOP) boundaries into 30 s chunks and routes 360p into the high-priority fast-start queue.',
+    metric: '240 chunks/rung · <1 min start',
+  },
+  {
+    step: '03',
+    stage: 'Transcode',
+    title: 'Spot DAG + write-once + lazy 4K',
+    detail:
+      'Spot workers encode chunks in parallel into unique attempt keys and drain inside EC2’s 2-min notice; 1440p/2160p wait lazily until vid_704 crosses a view threshold.',
+    metric: '30 s tasks · ~0% spot rework',
+  },
+  {
+    step: '04',
+    stage: 'Delivery',
+    title: 'Atomic manifest + buffer ABR',
+    detail:
+      'Packager validates segments and flips the HLS/DASH manifest atomically; players start low, ramp via buffer-based ABR, and pull hot head segments from ISP/CDN edge caches.',
+    metric: '4 s fMP4 · M11 tiered offload',
+  },
+];
+
+export type MechanicCategory = 'Ingest' | 'Transcoding' | 'Delivery';
+
+export interface MechanicCard {
+  id: string;
+  category: MechanicCategory;
+  title: string;
+  tagline: string;
+  definition: string;
+  walkthrough: string;
+  catch: string;
+}
+
+export const mechanics: MechanicCard[] = [
+  {
+    id: 'resumable-upload',
+    category: 'Ingest',
+    title: 'Single-PUT vs. Resumable multipart uploads',
+    tagline: 'Why flaky mobile uploads never converge without persisted part offsets.',
+    definition:
+      'A single PUT sends an entire video in one HTTP request—any cell-tower drop restarts from byte 0. Resumable/multipart uploads split the file into numbered chunks persisted in object storage so the app queries the last saved offset and resends only missing bytes.',
+    walkthrough:
+      'A 30-min, 2.7 GB phone video over a 10 Mbps uplink takes 36 min raw. At 10 drops/hour, one unbroken PUT survives with probability e^(−6) ≈ 0.25% (~99% abandon after 3 tries). Splitting into 8 MiB parts makes each attempt ~6.7 s (>98% single-try success), finishing near 36 min.',
+    catch:
+      'Object stores enforce part limits: S3 caps multipart uploads at 10,000 parts (5 MiB–5 GiB each) and GCS expires resumable sessions after 1 week. Scale part size dynamically for giant 4K files (e.g., 64 MiB parts for a 100 GB master) and expire abandoned parts with a lifecycle rule.',
+  },
+  {
+    id: 'gop-dag-spot',
+    category: 'Transcoding',
+    title: 'Whole-file vs. GOP-chunked transcoding DAGs on spot',
+    tagline: 'How chunk length controls both exponential spot rework and per-task startup overhead.',
+    definition:
+      'Instead of assigning one worker to transcode a 2-hour movie per resolution, a DAG splits the source at Group-of-Pictures (GOP) keyframes—independent frames that need no prior context—into short chunks encoded in parallel across cheap spot VMs.',
+    walkthrough:
+      'Under Poisson spot reclaims at rate θ, an unprotected task of length L costs (e^(θL) − 1)/θ in expectation. A whole-file 2-hour 2160p job (16 worker-hours) at 10%/h reclaims averages ~40 worker-hours (2.5× waste). Splitting into 30 s GOP chunks puts each task under EC2’s 2-min drain notice (L = 0), collapsing reclaim waste.',
+    catch:
+      'Per-task scheduling and codec startup (~2 s) creates a U-shape: 4 s chunks burn >30% of CPU on startup overhead, while multi-minute chunks burn CPU on spot restarts. Splits must align strictly to GOP keyframes, with audio encoded as a separate track to avoid splice pops.',
+  },
+  {
+    id: 'fast-start-sve',
+    category: 'Transcoding',
+    title: 'Two-class fast-start queues & SVE upload-pipelining',
+    tagline: 'Making a 2-hour video watchable in under a minute even during viral bursts.',
+    definition:
+      'Rather than waiting for the entire upload to finish and letting 360p wait behind 4K jobs in one FIFO queue, you pipeline chunk encoding as upload parts land (Facebook SVE) and isolate a cheap fast-start rung in a high-priority queue.',
+    walkthrough:
+      'As vid_704 uploads its first 30 s parts, the preprocessor enqueues 360p tasks into the high-priority lane (backed by a 10% on-demand worker floor) while 720p/1080p wait in the low-priority spot lane. During a 1,500 uploads/min burst, 360p uses a tiny slice of capacity and plays in <1 min (SVE cut time-to-share 2.3×–9.3×).',
+    catch:
+      'Strict priority starves the low-priority queue if the burst outlasts autoscaling, delaying HD rungs for hours. Pipelining also requires chunk-friendly container framing so the preprocessor doesn’t have to wait for an MP4 moov index written at the very end of the file.',
+  },
+  {
+    id: 'write-once-atomic',
+    category: 'Transcoding',
+    title: 'Idempotent write-once segment keys + atomic manifest publish',
+    tagline: 'Preventing retried spot tasks from serving torn playlists or mismatched segments.',
+    definition:
+      'Workers never overwrite live segment paths in place or append to live playlists mid-job. Each attempt writes to a unique, immutable key, and players only see the finished rendition after a single atomic manifest pointer swap.',
+    walkthrough:
+      'Encoders are not bit-for-bit deterministic across retries. If Attempt A writes seg_16.m4s and a retried Attempt B overwrites seg_17.m4s, players glitch on timestamp discontinuities. Writing to /{vid_704}/1080p/{attempt}/seg_n.m4s, validating the full rung, and atomically flipping the playlist pointer makes retries invisible.',
+    catch:
+      'Failed attempts leave orphaned segments in object storage that silently inflate storage bills unless swept by TTL/lifecycle rules. Stopping two live workers from racing on the same chunk still needs leases/fencing (covered in M15/M16).',
+  },
+  {
+    id: 'lazy-top-rungs',
+    category: 'Transcoding',
+    title: 'Lazy top-rung encoding for the long tail',
+    tagline: 'Why encoding 4K upfront for 0-view uploads destroys unit economics.',
+    definition:
+      'Most user-generated videos are watched only a few times on phones. Encode the fast-start (360p) and mid ladder (≤720p) at upload, and defer expensive 1080p/1440p/2160p and AV1/HEVC rungs until a video crosses a view threshold.',
+    walkthrough:
+      'On a 7-rung ladder (~35 Mbps total), 1440p + 2160p consume >70% of encode compute and drive ~290 TB/day of storage at 300 uploads/min. Encoding ≥1080p only for the hot 5% of uploads cuts daily storage growth and monthly compute spend by more than half.',
+    catch:
+      'Early viewers of a suddenly viral clip temporarily max out at 720p until the lazy DAG finishes (or pay just-in-time encode latency), and you must archive the original high-bitrate mezzanine file in cold storage so new rungs or future codecs can be derived later.',
+  },
+  {
+    id: 'abr-policies',
+    category: 'Delivery',
+    title: 'Adaptive Bitrate (ABR): fixed vs. throughput vs. buffer-based',
+    tagline: 'Why simple buffer fill beats noisy throughput predictors during mobile dips.',
+    definition:
+      'Video is packaged into short (4 s) segments across multiple bitrates so the player can step quality up or down between segments to avoid stalling while maximizing visual quality.',
+    walkthrough:
+      'A fixed 16 Mbps top rung stalls every viewer on a 3 Mbps phone link. Throughput-based ABR (picking ~0.8× measured speed) reacts late during a sudden 30 s dip to 20% bandwidth and drains the buffer. Buffer-based ABR (Netflix BBA) starts low (fast startup p90) and maps buffer seconds directly to rung choice—cutting rebuffers 10–20%.',
+    catch:
+      'At startup the buffer is empty, so buffer-based ABR still needs a low start rung or brief throughput estimate before switching to steady-state buffer control. Adding 4K rungs also expands bytes per title, which reduces CDN cache hit ratios (M11).',
+  },
+  {
+    id: 'isp-vs-cdn-economics',
+    category: 'Delivery',
+    title: 'ISP-embedded Open Connect prefill vs. pull-through CDN economics',
+    tagline: 'How head-vs-tail placement drives cost per 1,000 minutes from $1.00 down to ~$0.09.',
+    definition:
+      'At multi-Tbps scale, shipping dedicated cache appliances inside residential ISPs and pre-loading the popular catalog head overnight eliminates transit fees, while the long tail falls back to standard pull-through CDN and origin (reusing M11’s Che/H tiered cache math).',
+    walkthrough:
+      'At 2M concurrent viewers (5 Tbps, 1,620 PB/month), managed list pricing (~$1.00/1,000 min) costs tens of millions per month, whereas committed CDN egress ($0.005/GB) drops unit cost to ~$0.094/1,000 min. Off-peak ISP prefill serves the hot head locally (~10 ms TTFB) without burning peak transit.',
+    catch:
+      'Prefill depends on popularity forecasting—surprise viral hits still miss to CDN/origin, and cutting the overnight fill path leaves tomorrow’s releases cold. Below ~150M–250M min/month, engineering headcount outweighs per-minute savings.',
+  },
+];
+
+// ===========================================================================
 // §1 brief
 
 export const layers = [
@@ -16,19 +161,19 @@ export const layers = [
     layer: 'Ingest (upload)',
     question: 'How does a 3 GB file survive a phone moving between cell towers?',
     answer:
-      'Resumable / multipart upload: a session (S3 multipart upload id, GCS resumable session URI valid up to one week; verified Dec 2026), parts sized so the part count fits the provider limit (S3: 5 MiB–5 GiB parts, ≤ 10,000 parts, max object 48.8 TiB; verified Dec 2026), the client asks for the persisted offset and resends only what is missing. Upload directly to object storage with a pre-signed URL; the API never proxies bytes.',
+      'Resumable / multipart upload: the Upload API creates a session (S3 multipart upload id, or a GCS resumable session URI valid up to one week; verified Dec 2026) and hands back pre-signed URLs so bytes go straight to object storage without proxying through app servers. Part sizes are scaled to stay under provider caps (S3: 5 MiB–5 GiB parts, ≤ 10,000 parts, max object 48.8 TiB; verified Dec 2026), and after a drop the client asks for the last persisted offset and resends only the missing parts.',
   },
   {
     layer: 'Processing (transcoding DAG)',
     question: 'How long until it is playable, and what does a spot reclaim cost?',
     answer:
-      'Split the source into GOP-aligned chunks, build a per-video DAG (split → encode chunk × rung → package → publish), run chunk tasks in parallel while the upload is still arriving (Facebook SVE: 2.3×–9.3× faster time-to-share; verified Dec 2026). Tasks short enough to finish inside the preemption notice (EC2: 2 minutes; GCE Spot: 120 s if configured, otherwise best-effort ≤ 30 s; verified Dec 2026). A high-priority lane for a fast-start rung so something is watchable even when the fleet is behind.',
+      'Split the incoming stream at independent GOP (Group of Pictures) keyframes into short chunks, build a per-video task DAG (split → encode chunk × rung → package → publish), and start encoding chunks while the upload is still arriving (Facebook SVE cut time-to-share 2.3×–9.3×; verified Dec 2026). Keep each chunk short enough to finish inside the cloud preemption notice (EC2: 2 minutes; GCE Spot: 120 s if configured, otherwise best-effort ≤ 30 s; verified Dec 2026), and isolate a fast-start 360p rung in a high-priority lane so new videos play quickly even when the fleet is backlogged.',
   },
   {
     layer: 'Outputs & delivery',
     question: 'What does the player fetch, and from where?',
     answer:
-      'Write-once, content-addressed segment keys; the manifest (HLS playlist / DASH MPD) is published atomically once its segments exist, so a retried task can never mix two encodes. The player’s ABR picks a rung per segment; the popular head sits in caches near users (ISP-embedded appliances or CDN edge, M11 math), the long tail is served from CDN/origin and may not even have its top rungs encoded.',
+      'Every encode attempt writes to immutable, unique segment keys, and the manifest (HLS .m3u8 playlist / DASH .mpd file) is published via one atomic pointer swap once all segments are verified—so a retried spot task can never mix segments from two encodes. The player’s Adaptive Bitrate (ABR) logic picks a rung per 4 s segment; popular head titles sit inside ISP-embedded caches or CDN edge PoPs (M11 Che/H math), while the long tail is served from CDN/origin and often skips encoding top 4K rungs until views justify it.',
   },
 ];
 
@@ -50,31 +195,31 @@ export const lenses = [
 export const naive = [
   {
     claim: '“Upload with one PUT and retry on failure.”',
-    why: 'Time to a failure is roughly exponential: a 36-minute upload on a link that drops 10×/hour completes on a given attempt with probability e^(−6) ≈ 0.25%. Retrying the whole file never converges; resumable parts make each attempt ~7 seconds long and the expected time ≈ the raw transfer time.',
+    why: 'Network drops arrive roughly as a Poisson process, so surviving an unbroken upload shrinks exponentially with duration: a 36-minute upload on a link dropping 10×/hour completes on a single attempt with probability e^(−6) ≈ 0.25%. Whole-file retries almost never finish and waste gigabytes of cellular data; resumable 8 MiB parts turn each attempt into ~7 seconds so expected time stays close to raw transfer time.',
   },
   {
     claim: '“Transcoding is retryable, so run it all on spot.”',
-    why: 'Retryable is not free. A task of length T under preemption rate θ takes (e^(θT) − 1)/θ in expectation when it restarts from zero: a 16-hour 2160p whole-file encode at 10% reclaims/hour takes ≈ 2.5× its work. Chunk the work so each task is shorter than the notice window, and the same fleet loses almost nothing.',
+    why: 'Retryable does not mean free. A task of unprotected length T under hourly spot preemption rate θ takes (e^(θT) − 1)/θ in expectation when forced to restart from zero: a 16-hour whole-file 2160p encode at 10% reclaims/hour burns ≈ 2.5× its useful work. Splitting into GOP-aligned chunks shorter than the 2-minute notice window lets workers drain cleanly and cuts lost work near zero.',
   },
   {
     claim: '“Encode the full ladder for everything at upload.”',
-    why: 'Rendition count × catalog size is the storage and compute bill, and most uploads are long-tail videos watched a handful of times. Encode a fast-start rung and the mid ladder at upload; encode top rungs (1080p+ / 4K / extra codecs) when a video crosses a popularity threshold, or just-in-time.',
+    why: 'Total storage and compute scale as rendition count × catalog size, yet most creator uploads sit in the long tail with almost no views. Encode a fast-start rung (360p) and mid ladder (≤720p) immediately, and trigger expensive top rungs (1080p/4K) or extra codecs (HEVC/AV1) lazily once a video crosses a view threshold—or just-in-time on first request.',
   },
   {
     claim: '“Stream segments as they finish into a playlist.”',
-    why: 'Encoders are not bit-for-bit deterministic across retries or hosts; a retried chunk overwriting seg_17.ts while a player already cached seg_16.ts from the first attempt yields timestamp/GOP discontinuities, and an incrementally appended playlist can reference a segment the retry is mid-way through rewriting. DDIA Ch 11’s rule: task outputs are invisible until the task commits, and committing is atomic.',
+    why: 'Multi-threaded video encoders are not bit-for-bit deterministic across retries or different CPU hosts. If a retried task overwrites seg_17.ts in place while a player already cached seg_16.ts from attempt one, mismatched timestamps/GOP boundaries cause glitches or stalls—and appending live to the playlist exposes segments mid-rewrite. Follow DDIA Ch 11’s batch rule: keep task outputs invisible at unique attempt keys until one atomic manifest swap.',
   },
   {
     claim: '“Pick the bitrate from the user’s measured throughput.”',
-    why: 'Throughput estimates are noisy (TCP, HTTP and ABR interact); Netflix’s buffer-based approach cut rebuffer rate 10–20% at the same video rate (verified Dec 2026, Huang et al. 2014), and a year-long randomised trial found sophisticated schemes struggle to beat a simple buffer-based controller in the wild (verified Dec 2026, Puffer). Starting at the top rung makes startup slow and stalls on mobile.',
+    why: 'Client throughput estimates are notoriously noisy because TCP congestion control, HTTP chunk gaps, and ABR bitrate switches interfere with each other. Netflix’s buffer-based ABR (picking bitrates from remaining buffer seconds) cut rebuffers 10–20% at the same video quality (verified Dec 2026, Huang et al. 2014), and Stanford’s year-long Puffer trial confirmed complex ML predictors struggle to beat simple buffer controllers in the wild (verified Dec 2026). Starting at the top rung also slows startup and stalls mobile users.',
   },
   {
     claim: '“One fixed ladder for every title.”',
-    why: 'A cartoon looks fine at 1080p and 1 Mbps; a confetti-filled sports shot does not. Per-title (and per-shot) ladders pick rungs on the quality-vs-bitrate convex hull; Mux reports an ML-predicted hull beat a static ladder on ~84% of a test set (verified Dec 2026). Taught in the brief and matrix; not simulated.',
+    why: 'Simple animation looks crisp at 1080p in 1 Mbps, while high-motion sports or confetti turns blocky without 6+ Mbps. Per-title (and per-shot) encoding chooses rungs along each clip’s quality-vs-bitrate convex hull (the curve of best visual quality per Mbps); Mux’s ML-predicted hull beat a static ladder on ~84% of a test set (verified Dec 2026). Taught in the brief and matrix; not simulated.',
   },
   {
     claim: '“Pull-through caching is enough for a big premiere.”',
-    why: 'It works for steady demand; for a scheduled release, pre-positioning the title in ISP caches during the off-peak fill window keeps fill traffic off peak transit and the first viewers off origin (Open Connect: Netflix-supplied appliances inside ISPs, ISP supplies power, space and connectivity; “nightly content fills”; verified Dec 2026).',
+    why: 'On-demand pull-through works for steady catalogs, but during a scheduled premiere millions of viewers hit cold edge caches simultaneously at peak hours. Pre-positioning popular titles inside ISP-embedded caches during off-peak overnight fill windows keeps fill traffic off expensive peak transit and protects origin (Open Connect: Netflix supplies appliances inside ISPs; ISPs supply power, rack space, and connectivity; “nightly content fills”; verified Dec 2026).',
   },
 ];
 
@@ -83,39 +228,42 @@ export const tradeoffs = [
     title: 'Task granularity vs overhead vs preemption',
     mid: '“Use a queue and workers; retry on failure.”',
     signal:
-      'Chunk length sets three costs at once: per-task scheduling/startup overhead (tiny chunks waste), work lost per reclaim (long tasks waste exponentially), and stitching complexity (GOP alignment, audio as a separate track). Pick chunks that finish inside the preemption notice; drain on notice; keep a small on-demand floor for the fast-start lane.',
+      'Chunk duration sets three competing costs at once: tiny chunks (4 s) waste CPU on ~2 s per-task startup/scheduling overhead; whole-file tasks lose hours exponentially to spot reclaims ((e^(θL) − 1)/θ); and splitting requires clean GOP keyframe alignment plus separate audio tracks. Pick chunks that fit inside the 2-min preemption notice, enable drain-on-notice, and keep a small on-demand floor for the fast-start lane.',
   },
   {
     title: 'Encode-everything-upfront vs lazy / just-in-time rungs',
     mid: '“Precompute every rendition so playback is fast.”',
     signal:
-      'The head/tail split decides it: pre-encode the fast-start and mid rungs for all, top rungs and extra codecs (HEVC/AV1) only for videos that will be watched enough to amortise the encode (codec efficiency pays back in egress only on the head); storage tiering for cold renditions; re-derive renditions from the mezzanine instead of keeping everything forever.',
+      'Let the head/tail view distribution decide: eagerly encode the fast-start and mid rungs for all uploads, but encode 1080p/4K and expensive codecs (HEVC/AV1) only for popular titles where bandwidth savings repay the encode cost. Tier cold renditions to cheaper storage—or delete them and re-derive on demand from the archived mezzanine original.',
   },
   {
     title: 'Own the delivery stack vs managed per-minute pricing',
     mid: '“Use a CDN.”',
     signal:
-      'Compute cost per 1,000 minutes delivered: managed list prices are ≈ $1 per 1,000 minutes (Cloudflare Stream; Mux 1080p after 100k free; verified Dec 2026); at multi-Tbps scale, committed CDN egress at fractions of a cent per GB is ~10× cheaper per minute, and ISP-embedded caches cut it further, but you then own encoding, packaging, DRM, player and on-call.',
+      'Do the unit-economics math per 1,000 minutes delivered: managed platforms list around ~$1.00 per 1,000 minutes (Cloudflare Stream; Mux 1080p after 100k free; verified Dec 2026). At multi-Tbps scale, committed CDN egress at fractions of a cent per GB is ~10× cheaper (~$0.09/1,000 min), and ISP-embedded caches push it lower—but you take on encoding fleets, packaging, DRM, player QA, and 24/7 on-call.',
   },
 ];
 
 export const alsoInBrief = [
-  { term: 'HLS vs DASH and CMAF', text: 'One set of fMP4 segments, two manifests.' },
+  {
+    term: 'HLS vs DASH and CMAF',
+    text: 'HLS (Apple) and DASH (open standard) used to require storing two separate copies of every video segment. CMAF (Common Media Application Format) lets you store one set of fragmented MP4 (fMP4) segments and serve two tiny text manifests (.m3u8 and .mpd), halving storage and CDN cache footprint.',
+  },
   {
     term: 'DRM and signed playback',
-    text: 'The license server is a separate hot path; token per session, not per segment URL (cache keys are M11).',
+    text: 'The DRM license server is its own high-QPS hot path. Authorize playback via a per-session cookie/token rather than embedding a per-user signature into every segment URL—otherwise every viewer gets a distinct cache key and CDN hit ratio collapses (M11).',
   },
   {
     term: 'Thumbnails, captions and moderation',
-    text: 'DAG branches; they never block the fast-start rung.',
+    text: 'Run sprite thumbnails, speech-to-text captions, and safety/moderation inference as parallel DAG branches off the source chunks so slow ML stages never block the 360p fast-start rung from going live.',
   },
   {
     term: 'Live streaming',
-    text: 'Same ladder and ABR; segments are produced in real time, so the DAG is a pipeline per stream and latency is a segment-length budget (LL-HLS and RTMP/SRT ingest are out of scope).',
+    text: 'Uses the same bitrate ladder and ABR player, but segments are encoded in real time as frames arrive from RTMP/SRT ingest—turning segment duration into an end-to-end latency budget (LL-HLS/WebRTC details are out of scope here).',
   },
   {
     term: 'Player telemetry',
-    text: 'QoE beacons (startup time, rebuffer ratio, bitrate) may ride WebSocket/SSE; see M08 for connection scaling.',
+    text: 'Players emit periodic Quality-of-Experience (QoE) beacons—startup time, rebuffer ratio, bitrate switches—often over WebSocket or SSE; see M08 for scaling millions of persistent client connections.',
   },
 ];
 
@@ -148,10 +296,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Normalized minutes = output minutes × multiplier (codec, resolution, frame rate, quality mode); SD &lt; 720, HD 720–1080,
-        4K up to 2160; higher multipliers above 30/60 fps; reserved queues billed monthly with a 12-month commitment{' '}
-        <em>(verified Dec 2026)</em>. A 7-rung ladder with HEVC 4K multi-pass can be &gt; 30 normalized minutes per source
-        minute: this is the managed version of “rendition count × catalog”.
+        “Normalized minutes” means each encoded output minute is multiplied by a complexity factor (codec, resolution, frame
+        rate, single- vs. multi-pass quality mode): SD &lt; 720, HD 720–1080, 4K up to 2160, with higher multipliers above
+        30/60 fps; reserved queues bill monthly on a 12-month commitment <em>(verified Dec 2026)</em>. A 7-rung ladder with 4K
+        HEVC multi-pass easily exceeds 30 normalized minutes per source minute—the managed billing version of “rendition count ×
+        catalog”.
       </>
     ),
   },
@@ -170,7 +319,8 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The pricing page body was not returned to the fetcher; tiers and rates must be checked before shipping.
+        The pricing page body was not returned to the fetcher; verify current SD/HD/UHD per-minute rates and quotas before
+        shipping.
       </>
     ),
   },
@@ -190,8 +340,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        No first-party encoding service after June 2024; existing assets remain in the customer’s storage account; Azure Video
-        Indexer is not retired <em>(verified Dec 2026)</em>. An Azure design is “Blob + Front Door + partner encoder”.
+        Azure has no first-party encoding service after June 2024; existing media files stay in the customer’s Blob storage
+        account, and Azure Video Indexer (AI analysis) is not retired <em>(verified Dec 2026)</em>. On Azure today, plan for
+        Blob Storage + Front Door + a partner encoder.
       </>
     ),
   },
@@ -201,7 +352,8 @@ export const options: TradeoffOption[] = [
     provider: 'oss',
     category: 'Full video platform',
     values: {
-      billing: '1080p: input free (basic), $0.03125/min (plus, live); storage $0.003/min-month; delivery $0.001/min after 100k free min/month (verified)',
+      billing:
+        '1080p: input free (basic), $0.03125/min (plus, live); storage $0.003/min-month; delivery $0.001/min after 100k free min/month (verified)',
       ladder: 'Managed; ML-predicted per-title ladders (2018 write-up) (verified)',
       ingest: 'Direct uploads / URL ingest (unverified detail)',
       delivery: 'Included (multi-CDN) (unverified detail)',
@@ -210,9 +362,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        100,000 delivery minutes and $20 credit free per month; first-tier rates are a ceiling, volume pricing lower; 720p
-        cheaper, 2K/4K higher <em>(verified Dec 2026)</em>. Mux’s per-title model trained on ~500 clips, ~140 days of brute-force
-        processing; hull estimate for an hour of video in ~1 minute <em>(verified, 2018)</em>.
+        Includes 100,000 free delivery minutes and $20 credit per month; published rates are first-tier ceilings (volume contracts
+        discount further), with 720p cheaper and 2K/4K higher <em>(verified Dec 2026)</em>. Mux’s per-title ML model—trained on
+        ~500 clips via ~140 days of brute-force encodes—predicts the optimal bitrate-vs-quality curve (convex hull) for an hour
+        of video in ~1 minute <em>(verified, 2018)</em>.
       </>
     ),
   },
@@ -231,8 +384,8 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Storage billed by duration rounded up to the second; enterprise can exceed quota without interruption{' '}
-        <em>(verified Dec 2026)</em>.
+        Storage is metered by video duration rounded up to the nearest second rather than gigabytes; enterprise contracts can
+        exceed prepaid storage quotas without hard-blocking uploads <em>(verified Dec 2026)</em>.
       </>
     ),
   },
@@ -265,10 +418,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Choose chunk length against the preemption notice (simulator); GCS resumable chunks must be multiples of 256 KiB and
-        sessions expire after a week (410 within a week, 404 after) <em>(verified Dec 2026)</em>; S3 recommends multipart above
-        ~100 MB <em>(verified Dec 2026)</em>. Hardware acceleration changes the economics at YouTube scale (VCU: 20–33×
-        efficiency, reading 4).
+        Size GOP chunks to finish inside the cloud preemption notice (test in the simulator); GCS resumable chunks must be
+        multiples of 256 KiB and sessions expire after a week (HTTP 410 within a week, 404 after){' '}
+        <em>(verified Dec 2026)</em>; S3 recommends multipart above ~100 MB <em>(verified Dec 2026)</em>. At YouTube scale,
+        custom hardware accelerators (Google’s Video Coding Unit / VCU) shift the cost curve 20–33× over CPU encoding (reading
+        4).
       </>
     ),
   },
@@ -302,23 +456,23 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Video generation serving is a transcoding DAG with an expensive first node',
-    text: 'A generated clip goes through the same split → encode → package → publish DAG; GPU minutes dominate, so preemption-safe task sizing (checkpoint every N frames or per chunk) is the same (e^(θL) − 1)/θ trade-off with a higher cost per lost minute.',
+    text: 'A generated clip flows through the same split → encode → package → publish DAG; because GPU minutes dominate, preemption-safe task sizing (checkpointing every N frames or per chunk) follows the exact same (e^(θL) − 1)/θ rework math with a far higher cost per lost minute.',
   },
   {
     concept: 'Batch video understanding is a DAG branch',
-    text: 'Captioning, embeddings and moderation: frame sampling and embedding run as parallel chunk tasks off the mezzanine; they must not block the fast-start rung (priority lane) and must be idempotent (write embeddings by (video_id, chunk, model_version)).',
+    text: 'Captioning, vector embeddings, and safety moderation sample frames in parallel chunk tasks off the archived mezzanine (source master); they must never block the fast-start 360p lane and must write idempotently keyed by (video_id, chunk, model_version).',
   },
   {
     concept: 'Training data pipelines re-encode at scale',
-    text: 'Curating video datasets means decoding/resizing petabytes on spot fleets; whole-file tasks on long videos waste the same way; hardware decode/encode (VCU-style accelerators) changes the cost curve.',
+    text: 'Curating video training datasets decodes and resizes petabytes of raw clips on spot fleets; whole-file jobs on long sources suffer the same exponential spot rework, and custom hardware decode/encode (VCU-style accelerators) dominates fleet cost.',
   },
   {
     concept: 'Adaptive bitrate ideas appear in LLM streaming',
-    text: 'Token streaming over flaky links uses the same playout-buffer reasoning (client buffers tokens, smooths display), and model “ladders” (small → large model routing by budget) mirror rendition ladders; Puffer’s lesson that simple, buffer-based controllers beat clever predictors trained in emulation applies to learned routers too.',
+    text: 'Token streaming over flaky mobile links uses the same playout-buffer smoothing logic, and model “ladders” (routing small → large LLMs by latency/cost budget) mirror rendition ladders; Puffer’s lesson that simple buffer-based controllers beat complex learned predictors trained in emulation applies to learned LLM routers too.',
   },
   {
     concept: 'Per-title ladders are learned models',
-    text: 'Mux predicts the convex hull with a video model instead of brute-forcing ~350 encodes per clip: an ML inference step inside an infra pipeline, with its own fallback (static ladder) when the model is unsure.',
+    text: 'Instead of brute-forcing ~350 trial encodes per video to map its quality-vs-bitrate convex hull, Mux predicts the optimal ladder with an ML video model—an inference step embedded inside a media pipeline, backed by a static fallback ladder when confidence is low.',
   },
 ];
 
@@ -420,18 +574,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Ingest / resumability',
     comment: (
       <>
-        A 30-minute phone video at 12 Mbps is ~2.7 GB; on a 10 Mbps uplink that is a 36-minute request. If the connection drops
-        ten times an hour, one attempt succeeds with probability about <code>e^(−6)</code>, a quarter of a percent, and three
-        full retries still fail 99% of the time. Each retry also re-sends gigabytes over the user’s data plan. The two-hour
-        limit in Context makes this the common case for long videos, not an edge case.
+        A 30-minute phone video at 12 Mbps is ~2.7 GB; on a 10 Mbps mobile uplink that is a 36-minute unbroken request. If the
+        connection drops ten times an hour (cell handoffs, Wi-Fi transitions), one attempt survives with probability{' '}
+        <code>e^(−6) ≈ 0.25%</code>, so even three whole-file retries still fail ~99% of the time—and each retry re-burns
+        gigabytes of the user’s cellular data plan. With a two-hour limit in Context, failure becomes the normal path for long
+        uploads.
       </>
     ),
     fix: (
       <>
-        Use resumable sessions (S3 multipart with part size scaled so parts ≤ 10,000, or GCS resumable sessions): the client
-        persists the upload id, asks for the committed offset after a drop and sends only the missing parts. Abort incomplete
-        multipart uploads with a lifecycle rule. Start processing as parts land (chunk-aligned) instead of waiting for
-        completion.
+        Switch to resumable multipart sessions (S3 multipart with part size scaled so total parts stay ≤ 10,000, or GCS
+        resumable sessions): persist the upload session ID on the device, ask for the last committed byte offset after a drop,
+        and upload only missing parts. Add a bucket lifecycle rule to auto-abort incomplete multipart uploads, and pipeline
+        chunk processing as parts arrive instead of waiting for the final byte.
       </>
     ),
   },
@@ -442,17 +597,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Task granularity / preemption',
     comment: (
       <>
-        “Retryable” hides the cost. A whole-file 2160p encode of a two-hour source is roughly 16 worker-hours; at a 10% hourly
-        reclaim rate it is interrupted most of the time and restarts from zero, so its expected cost is about 2.5× the work, and
-        the 4K rendition lands days later. It also serialises latency: the fast 360p rung cannot appear until a whole-file task
-        finishes after the whole upload, which breaks the “watchable in minutes” goal for any long video.
+        Calling transcoding “safely retryable” hides exponential spot rework. A whole-file 2160p encode of a two-hour video takes
+        roughly 16 worker-hours; at a 10%/hour spot reclaim rate, preemption interrupts it almost every run and restarts from
+        zero, inflating expected compute to ~2.5× (~40 worker-hours) and delaying 4K delivery by days. Whole-file tasks also
+        serialize latency: even the tiny 360p fast-start rung cannot play until a full-file task completes after the full
+        upload, breaking the “watchable in minutes” SLA.
       </>
     ),
     fix: (
       <>
-        Split at GOP boundaries into chunks that finish inside the 2-minute notice; encode chunks in parallel and concatenate;
-        drain on the interruption notice; keep a small on-demand floor and a high-priority lane for the fast-start rung so the
-        queue backlog never blocks first playback. Track wasted worker-minutes as a pipeline SLO.
+        Split each source at GOP (keyframe) boundaries into short chunks (e.g., 30 s) that finish inside EC2’s 2-minute
+        preemption notice, encode chunks in parallel across spot workers, and stitch them back. Enable drain-on-notice, keep a
+        small (~10%) on-demand worker floor plus a high-priority fast-start lane for 360p, and track wasted worker-minutes as a
+        first-class pipeline SLO.
       </>
     ),
   },
@@ -463,19 +620,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Idempotent outputs / manifest consistency',
     comment: (
       <>
-        Two attempts of the same chunk are not byte-identical (encoder threading, timestamps, rate control), and a retried task
-        writes the same <code>seg_n</code> key. A player that cached <code>seg_16</code> from attempt one and gets{' '}
-        <code>seg_17</code> from attempt two can glitch or stall, CDN caches may hold either version, and appending to the
-        playlist as segments are written means the playlist can reference a segment that is still being rewritten. This is
-        DDIA’s batch rule broken: outputs must be invisible until the task commits.
+        Two encode attempts of the same chunk are not byte-identical (due to multi-threaded rate control and frame timestamps).
+        When a retried worker overwrites fixed <code>seg_n.m4s</code> keys in place, a player or CDN edge can cache{' '}
+        <code>seg_16</code> from attempt one and fetch <code>seg_17</code> from attempt two, causing playback glitches or stalls.
+        Appending segments live to the playlist also exposes entries whose segment file is mid-rewrite—violating DDIA Ch 11’s
+        rule that batch task outputs stay invisible until an atomic commit.
       </>
     ),
     fix: (
       <>
-        Write each attempt to a unique key (<code>/{'{video}'}/{'{rendition}'}/{'{attempt-or-hash}'}/seg_n</code>), validate the
-        rung (segment count, durations, GOP alignment), then publish the rendition playlist and master playlist with one atomic
-        pointer swap (write new manifest, then flip a versioned pointer). Retries become invisible; late zombie writes go to
-        orphaned keys and are garbage-collected. Lease/fencing of duplicate executions is M15/M16.
+        Write every attempt to a unique, write-once object key (
+        <code>/{'{video}'}/{'{rendition}'}/{'{attempt-or-hash}'}/seg_n.m4s</code>), validate the full rung (segment count,
+        durations, GOP alignment), write a versioned manifest, and publish via one atomic pointer swap. Retries become invisible
+        to viewers, and orphaned attempt keys are cleaned up by lifecycle rules (duplicate-execution leases/fencing live in
+        M15/M16).
       </>
     ),
   },
@@ -486,17 +644,18 @@ export const flaws: DesignFlaw[] = [
     category: 'Cost / head vs tail',
     comment: (
       <>
-        At 300 uploads a minute averaging five minutes, a seven-rung ladder (~35 Mbps summed) adds about 290 TB a day at average
-        load, and the 1440p and 2160p rungs are more than 70% of the encode cost. Most uploads will be watched a few times,
-        mostly on phones, so the top rungs are rarely fetched; we pay to encode and store them forever.
+        At 300 uploads/minute averaging five minutes, encoding all seven rungs (~35 Mbps summed) adds roughly 290 TB/day to
+        standard storage at average load, and the 1440p + 2160p rungs account for over 70% of total encode compute. Because
+        creator catalogs are heavy-tailed—most uploads get a handful of mobile views—encoding and storing 4K forever for zero-view
+        videos burns both compute and storage budgets with no viewer benefit.
       </>
     ),
     fix: (
       <>
-        Encode the fast-start and mid rungs (≤ 720p or 1080p) at upload; encode top rungs and extra codecs when a video crosses
-        a view threshold (or just-in-time on first request for the tail); use per-title ladders for the head; move cold
-        renditions to infrequent-access tiers or delete them and re-derive from the mezzanine. Report storage and encode cost per
-        minute delivered, split by head and tail.
+        Eagerly encode only the fast-start and mid rungs (≤ 720p or 1080p) at upload; trigger 1440p/2160p and extra codecs
+        (HEVC/AV1) lazily once a video crosses a view threshold (or just-in-time on demand). Apply per-title ladders to the
+        popular head, tier cold renditions to infrequent-access storage (or delete and re-derive from the archived mezzanine),
+        and track encode + storage cost per minute watched split by head vs. tail.
       </>
     ),
   },
@@ -529,11 +688,11 @@ export const estimate: EstimationExercise = {
     <ol className="list-decimal space-y-2 pl-4">
       <li>
         Peak source minutes: <code>20,000 × 5 = 100,000/h = 1,667/min</code>; busy workers <code>1,667 × 4.5 = 7,500</code>; at
-        70% → <code>≈ 10,714</code>.
+        70% target utilisation → <code>≈ 10,714</code>.
       </li>
       <li>
-        Storage: <code>12,000 × 5 × 24 = 1,440,000</code> source-min/day; per minute of all rungs{' '}
-        <code>10.4 × 60 / 8 = 78 MB</code>; <code>1.44M × 78 MB ≈ 112 TB/day</code> (mezzanine originals extra).
+        Storage: <code>12,000 × 5 × 24 = 1,440,000</code> source-min/day; per minute across all rungs{' '}
+        <code>10.4 × 60 / 8 = 78 MB</code>; <code>1.44M × 78 MB ≈ 112 TB/day</code> (archived mezzanine originals extra).
       </li>
       <li>
         Egress: <code>2M × 2.5 Mbps = 5 Tbps</code>.
@@ -545,9 +704,9 @@ export const estimate: EstimationExercise = {
         Bill: <code>1.62e9 GB × $0.005 ≈ $8.1M/month</code>.
       </li>
       <li>
-        Per 1,000 minutes: <code>1,000 × 2.5 Mbps × 60 / 8 = 18.75 GB × $0.005 ≈ $0.094</code>, about a tenth of the ≈ $1.00 list
-        price per 1,000 minutes delivered at Cloudflare Stream or Mux <em>(verified)</em>. At this volume owning delivery wins on
-        unit cost; at 1% of it, the managed price buys an entire team’s worth of work.
+        Per 1,000 minutes: <code>1,000 × 2.5 Mbps × 60 / 8 = 18.75 GB × $0.005 ≈ $0.094</code>—roughly a tenth of the ≈ $1.00
+        list price per 1,000 minutes delivered on Cloudflare Stream or Mux <em>(verified)</em>. At this scale owning delivery
+        wins decisively on unit cost; at 1% of this volume, the managed rate buys an entire media-infra team’s work.
       </li>
     </ol>
   ),
@@ -566,25 +725,32 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Pipelining',
         midLevel: '“Add more workers.”',
-        signal: 'Resumable upload; chunks are processed as they land (SVE-style), not after completion.',
+        signal:
+          'Use resumable multipart uploads and start splitting/encoding chunks as parts arrive (Facebook SVE pattern) instead of waiting for the entire 2-hour file to finish uploading.',
         redFlag: '“Make uploads faster.”',
       },
       {
         criterion: 'Task size vs preemption',
-        signal: 'GOP-aligned chunks shorter than the 2-minute notice; expected cost (e^(θL) − 1)/θ; drain on notice; overhead floor for tiny chunks.',
+        signal:
+          'Split into GOP-aligned chunks shorter than the 2-minute spot notice so expected rework (e^(θL) − 1)/θ stays near zero; enable drain-on-notice while avoiding tiny chunks dominated by ~2 s task startup overhead.',
       },
       {
         criterion: 'Priority',
-        signal: 'Fast-start rung in a high-priority lane with an on-demand floor; higher rungs and moderation branches can lag.',
+        signal:
+          'Isolate a fast-start rung (360p) in a high-priority lane backed by a small on-demand worker floor; let 1080p/4K rungs and moderation/caption branches run in the low-priority spot queue.',
       },
       {
         criterion: 'Idempotent outputs',
-        signal: 'Unique keys per attempt, atomic manifest publish; master playlist gains rungs as each is validated.',
+        signal:
+          'Write each attempt to unique write-once keys and publish manifests atomically; add higher rungs to the master playlist only after each rung validates.',
       },
-      { criterion: 'Measurement', signal: 'Time-to-first-playable and wasted worker-minutes as SLOs; queue wait per lane.' },
+      {
+        criterion: 'Measurement',
+        signal: 'Track time-to-first-playable, per-lane queue wait, and wasted spot worker-minutes as explicit pipeline SLOs.',
+      },
     ],
     modelAnswer:
-      'Resumable multipart upload, chunk DAG starting on first part, 30 s GOP chunks, fast-start lane with on-demand floor, atomic per-rung publish, per-lane wait SLO.',
+      'Switch to resumable multipart upload and pipeline chunk processing as parts land (SVE-style). Split at GOP boundaries into ~30 s chunks so tasks finish inside the 2-minute spot drain window, route 360p into a high-priority fast-start lane with a small on-demand floor, write segments to unique attempt keys with atomic per-rung manifest swaps, and alert on per-lane queue wait and wasted worker-minutes.',
   },
   {
     id: 'mastery-12-video-streaming-build-vs-buy-video',
@@ -597,25 +763,32 @@ export const drills: DefendExercise[] = [
     rubric: [
       {
         criterion: 'Unit cost math',
-        signal: 'Managed ≈ $1 per 1,000 min delivered → ~$20k/month now; self-built delivery at committed egress is ~10× cheaper per minute but adds encode, packaging, DRM, player, on-call.',
+        signal:
+          'Managed list price is ~$1 per 1,000 min delivered (~$20k/month today); self-built committed CDN egress is ~10× cheaper per minute, but requires owning encoding, packaging, DRM, player QA, and on-call.',
         redFlag: '“Build because it’s cheaper per GB.”',
       },
       {
         criterion: 'People cost',
-        signal: 'Even two engineers dominate $20k/month; revisit when managed spend exceeds a team’s cost or a feature is missing.',
+        signal:
+          'Even two engineers’ loaded salaries outweigh $20k/month—buy now and revisit once managed spend reaches ~$150k–$250k/month or a missing enterprise feature forces a switch.',
       },
       {
         criterion: 'Exit plan',
-        signal: 'Keep mezzanines in your own bucket; avoid proprietary player features; contractual volume pricing.',
+        signal:
+          'Keep raw mezzanine originals and metadata in your own object bucket, avoid vendor-locked player extensions, and negotiate volume tiers as minutes grow 5×/year.',
       },
       {
         criterion: 'Hybrid',
-        signal: 'Managed encoding + own CDN, or own encoding (MediaConvert) + managed delivery, as intermediate steps.',
+        signal:
+          'Recognize intermediate steps rather than an all-or-nothing rewrite: e.g., managed encoding (MediaConvert/Mux) paired with your own committed CDN first.',
       },
-      { criterion: 'Risk', signal: 'Vendor retirement is real (Azure Media Services, June 2024).' },
+      {
+        criterion: 'Risk',
+        signal: 'Account for vendor deprecation risk (Azure Media Services retired June 2024) by keeping sources portable.',
+      },
     ],
     modelAnswer:
-      'Buy now, keep originals and metadata portable, review at ~$150–250k/month managed spend or when unit economics per customer break; then move delivery first.',
+      'Buy Mux or Cloudflare Stream today (~$20k/month is far cheaper than dedicating 2+ of your 6 engineers to media infrastructure). Keep raw mezzanine originals and catalog metadata in your own bucket to preserve portability against vendor lock-in or retirements (like Azure Media Services), negotiate volume tiers, and revisit at ~$150k–$250k/month—migrating delivery/CDN first as a hybrid step.',
   },
   {
     id: 'mastery-12-video-streaming-rebuffer-after-ladder-change',
@@ -629,21 +802,32 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'ABR mechanics',
         midLevel: '“Lower the max bitrate.”',
-        signal: 'Starting rung chosen by screen, not bandwidth; throughput estimates lag dips; buffer-based selection (Huang et al.) reduces rebuffers at the same rate.',
+        signal:
+          'Picking the starting rung by screen resolution instead of available bandwidth stalls slow mobile links; noisy throughput estimates lag dips, whereas buffer-based ABR (Huang et al.) cuts rebuffers 10–20% at the same bitrate.',
       },
-      { criterion: 'Ladder design', signal: 'Big jumps between rungs; per-title ladders; cap by device and network class.' },
-      { criterion: 'Startup', signal: 'Start low, ramp by buffer; first segment from cache (ISP/CDN hit) not origin.' },
+      {
+        criterion: 'Ladder design',
+        signal:
+          'Large jumps between top rungs force harsh stalls; use per-title ladders for the head and cap max rendition by device + network class (cellular vs. Wi-Fi).',
+      },
+      {
+        criterion: 'Startup',
+        signal:
+          'Start on a low fast-start rung (240p/360p) to keep startup p90 low, ramp up only as the buffer fills, and serve the first segment from edge/ISP caches rather than origin.',
+      },
       {
         criterion: 'Evidence',
-        signal: 'QoE telemetry by network type; randomised A/B (Puffer’s lesson: emulation results do not transfer).',
+        signal:
+          'Slice QoE telemetry (rebuffer ratio, startup p90) by network class and run randomized live A/B tests—Puffer proved offline simulator wins often fail on real heavy-tailed networks.',
       },
       {
         criterion: 'Delivery',
-        signal: 'Head of catalog cached near users; new rungs reduce cache hit ratio (more bytes per title, M11).',
+        signal:
+          'Adding heavy 1440p/2160p rungs multiplies bytes per title, shrinking effective cache capacity and lowering edge hit ratios (M11).',
       },
     ],
     modelAnswer:
-      'Start at a low rung and use buffer-based selection, cap top rungs by device/network class, per-title ladder for the head, A/B with rebuffer ratio and startup p90 as guardrails.',
+      'Stop selecting the starting rung by screen size—start low (240p/360p) for fast startup p90 and switch to buffer-based ABR so players step down smoothly during cellular dips. Cap 1440p/2160p by device and network class, use per-title ladders for popular titles so edge caches aren’t diluted by bloated 4K segments (M11), and validate fixes via randomized live A/B tests with rebuffer ratio and startup p90 guardrails.',
   },
 ];
 
@@ -658,28 +842,28 @@ export const mcq: MultipleChoiceExercise = {
       id: 'chunk',
       text: 'Split the source into GOP-aligned chunks short enough to finish within the interruption notice.',
       correct: true,
-      explanation: 'Expected rework grows exponentially with the unprotected task length.',
+      explanation: 'Correct: expected spot rework grows exponentially with unprotected task length L as (e^(θL) − 1)/θ, so shrinking tasks below the notice window collapses lost work.',
     },
     {
       id: 'drain',
       text: 'Drain on the 2-minute interruption notice so tasks already near completion finish.',
       correct: true,
-      explanation: 'The last two minutes of each task become safe.',
+      explanation: 'Correct: draining protects the final 2 minutes of every task, reducing its unprotected length L to max(0, task_time − 2 min).',
     },
     {
       id: 'retry',
       text: 'Retry failed tasks immediately with more attempts.',
-      explanation: 'Wrong: more attempts do not reduce work lost per attempt.',
+      explanation: 'Wrong: retrying a whole-file task more times does not shrink how many hours are lost on each preemption.',
     },
     {
       id: 'visibility',
       text: 'Increase the queue’s visibility timeout.',
-      explanation: 'Wrong: changes duplicate-delivery timing, not reclaim losses.',
+      explanation: 'Wrong: visibility timeout only controls when a broker re-delivers an unacknowledged message, not when cloud spot VMs reclaim compute.',
     },
     {
       id: 'priority',
       text: 'Move the 360p rung to a priority lane.',
-      explanation: 'Wrong: improves time-to-first-playable, not the 4K rework.',
+      explanation: 'Wrong: a priority lane improves time-to-first-playable for 360p during spikes, but does not reduce spot reclaim rework on whole-file 4K jobs.',
     },
   ],
 };

@@ -7,6 +7,7 @@ import type {
   TradeoffCriterion,
   TradeoffOption,
 } from '@/components/lab';
+import { HintTerm } from './Simulator';
 
 // ===========================================================================
 // §3 Cloud & open-source comparison: clocks and id generation
@@ -48,15 +49,21 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Local endpoint <code>169.254.169.123</code> (IPv6 <code>fd00:ec2::123</code> on Nitro) <em>(verified)</em>.
-        Microsecond accuracy comes from the PTP hardware clock (PHC) exposed through ENA (driver 2.10.0+) on Linux; the
-        enhanced service requires a <code>precision-time</code> placement-group strategy on listed families (M7a/M7g/M7i,
-        C7a/C7i, R7a/R7i, I8g and later) <em>(verified)</em>. <strong>Leap seconds differ by path:</strong> the public{' '}
-        <code>time.aws.com</code> endpoint smears, the PHC “will add the leap second following UTC standards” (steps){' '}
-        <em>(verified)</em>, so mixing the two in one fleet reproduces the “mixed smear” case in the simulator. Link-local
-        services including NTP are limited to 1,024 packets/s per instance <em>(verified)</em>. ClockBound returns an
-        interval, not a point, which is what a commit-wait or “is this timestamp in the past” check needs. Aurora DSQL uses
-        this clock infrastructure (AWS Database Blog part 5; body not read when the spec was written).
+        Every EC2 instance can reach the local link-local endpoint <code>169.254.169.123</code> (IPv6{' '}
+        <code>fd00:ec2::123</code> on Nitro) with no internet hop <em>(verified)</em>. Microsecond accuracy comes from a
+        dedicated PTP hardware clock (PHC) exposed directly through the Elastic Network Adapter (ENA driver 2.10.0+) on
+        Linux; the enhanced service requires a <code>precision-time</code> placement-group strategy on listed families
+        (M7a/M7g/M7i, C7a/C7i, R7a/R7i, I8g and later) <em>(verified)</em>.{' '}
+        <strong>Leap seconds differ by path:</strong> the public <code>time.aws.com</code> endpoint uses a{' '}
+        <HintTerm hint="Gradually slows the system clock over 12–24 hours (~11.6 ppm) to absorb a leap second without repeating a timestamp.">
+          leap smear
+        </HintTerm>
+        , whereas the PHC “will add the leap second following UTC standards” (steps backward 1 s) <em>(verified)</em>—so
+        mixing the two in one fleet creates up to a 500 ms split (the “mixed fleet” case in the simulator). Link-local
+        services including NTP are rate-limited to 1,024 packets/s per instance <em>(verified)</em>. Instead of pretending
+        to know the exact instant, ClockBound returns an uncertainty interval <code>[earliest, latest]</code>, which is
+        exactly what a commit-wait or “is this timestamp strictly in the past?” check needs. Aurora DSQL builds on this
+        clock infrastructure (AWS Database Blog part 5; body not read when the spec was written).
       </>
     ),
   },
@@ -77,12 +84,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        <code>nextval</code> is non-transactional: rolled-back inserts leave gaps, and <code>CACHE n</code> gives each
-        session a private block, so ids from two sessions interleave out of commit order (the sequence-block inversion in
-        the simulator). Ids are not commit order even with <code>CACHE 1</code>: a transaction that took id 100 can commit
-        after id 101. Logical replication does not replicate sequence state{' '}
-        <em>(unverified for current major versions)</em>: after a blue/green or logical cut-over, reset sequences or
-        collide. Cross-region writers to one sequence pay the RTT per id.
+        <code>nextval</code> runs outside transaction rollback so concurrent writers never block each other: if an insert
+        rolls back, its ID is simply skipped, leaving gaps. Setting <code>CACHE n</code> hands each DB session a private
+        block of <code>n</code> IDs (hi/lo batching), which cuts round trips but lets two active sessions emit IDs out of
+        commit order (the sequence-block inversion in the simulator). Even with <code>CACHE 1</code>, ID order is{' '}
+        <em>not</em> commit order—transaction A can claim ID 100 and commit 5 ms after transaction B commits ID 101.
+        Logical replication also does not replicate sequence state <em>(unverified for current major versions)</em>: after
+        a blue/green or logical cut-over, you must manually bump sequences above <code>MAX(id)</code> or new inserts will
+        collide with existing keys. Cross-region writers hitting one central sequence pay a full WAN round trip per ID.
       </>
     ),
   },
@@ -103,10 +112,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A single counter item is one partition key on one partition; its per-partition write limit (see M01, not
-        re-matrixed) caps id throughput, and every id is a conditional write round trip. Use it to hand out{' '}
-        <strong>blocks</strong> (ADD 1,000) for hi/lo allocation, never per id. DynamoDB itself hashes the partition key, so
-        time-ordered ids as partition keys do not hot-spot; time-ordered <em>sort keys</em> within one partition key do.
+        Storing a global counter in one DynamoDB item pins every increment onto a single partition key and therefore a
+        single physical partition—so DynamoDB’s per-partition write limit (see M01, not re-matrixed) hard-caps ID
+        throughput, and every mint pays a network round trip. If you must use DynamoDB for sequences, hand out{' '}
+        <strong>blocks</strong> (<code>ADD 1,000</code> per call) for hi/lo local allocation rather than calling it per
+        ID. Note that DynamoDB hashes its partition key, so time-ordered IDs used as partition keys spread evenly across
+        shards; time-ordered <em>sort keys</em> all under the same partition key still hot-spot that partition.
       </>
     ),
   },
@@ -127,9 +138,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Linux VMs get host time via Hyper-V (VMICTimeSync) and a PTP clock source; chrony is the recommended client{' '}
-        <em>(unverified)</em>. Host maintenance and live migration can pause a VM; on resume the guest clock is corrected,
-        which is a step from the application’s point of view. Treat VM pause as a clock event.
+        Linux VMs read host time from Hyper-V (VMICTimeSync) and a virtual PTP clock source; <code>chrony</code> is the
+        recommended daemon to steer the guest clock smoothly <em>(unverified)</em>. The hidden hazard in cloud VMs is host
+        maintenance and live migration: the hypervisor freezes the guest VM for seconds (or restores a snapshot), and when
+        it resumes, the guest clock jumps to catch up with the host. From your app’s viewpoint, that sudden jump is a
+        clock step—so treat VM pause/resume just like an NTP step event.
       </>
     ),
   },
@@ -150,10 +163,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Identity values are cached; after a restart or failover the cache is lost and the next value jumps, typically by
-        1,000 (<code>int</code>) or 10,000 (<code>bigint</code>) <em>(unverified)</em>. <code>IDENTITY_CACHE = OFF</code>{' '}
-        removes the jump at a throughput cost. <code>NEWSEQUENTIALID()</code> is sequential only per machine and restarts
-        lower after a reboot <em>(unverified)</em>; it is not a global ordering.
+        To avoid flushing the sequence counter to disk on every insert, SQL Server caches identity values in memory; after
+        an unexpected restart or failover, unused cached values are discarded and the next ID jumps—typically by 1,000 for{' '}
+        <code>int</code> or 10,000 for <code>bigint</code> <em>(unverified)</em>. Turning{' '}
+        <code>IDENTITY_CACHE = OFF</code> eliminates those jumps by logging every increment, at the cost of lower insert
+        throughput. <code>NEWSEQUENTIALID()</code> generates B-tree-friendly UUIDs only on a single machine and can reset
+        to a lower starting value after a Windows reboot <em>(unverified)</em>—never treat it as a global time order.
       </>
     ),
   },
@@ -174,10 +189,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        No server-side auto-increment; the client supplies <code>id</code> (string, unique within a logical partition).{' '}
-        <code>_ts</code> is the server’s last-modified time in epoch seconds <em>(unverified)</em>: too coarse to order
-        events and changed on every update. Change-feed order is guaranteed only within a logical partition key, so
-        ordering requirements become a partition-key choice.
+        Cosmos DB has no auto-increment counter; clients supply the string <code>id</code> (which only has to be unique
+        within its logical partition). The built-in <code>_ts</code> field is the server’s last-modified time in whole
+        epoch seconds <em>(unverified)</em>—far too coarse to order rapid events, and overwritten every time a document is
+        updated. Because Cosmos DB guarantees change-feed order only inside a single logical partition key, any
+        per-entity ordering requirement turns directly into a partition-key design choice.
       </>
     ),
   },
@@ -198,11 +214,17 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        TrueTime exposes <code>[earliest, latest]</code>; a read-write transaction picks a commit timestamp and{' '}
-        <strong>waits until <code>earliest</code> passes it</strong> before releasing locks, so any later transaction
-        anywhere gets a larger timestamp (external consistency). Google’s bound is quoted at 7 ms (CockroachDB post){' '}
-        <em>(verified)</em>. <code>PENDING_COMMIT_TIMESTAMP()</code> writes the commit timestamp into a column{' '}
-        <em>(unverified name)</em>, but using it as a leading key hot-spots the newest split (M01).
+        Backed by GPS receivers and atomic clocks in every datacenter, TrueTime returns an uncertainty interval{' '}
+        <code>[earliest, latest]</code> instead of a single timestamp. A read-write transaction picks commit timestamp{' '}
+        <code>s = latest</code> and performs a{' '}
+        <HintTerm hint="Spanner holds transaction locks until TrueTime.earliest exceeds the chosen commit timestamp s, guaranteeing s is strictly in the past on every machine globally.">
+          commit wait
+        </HintTerm>
+        —pausing until <code>earliest &gt; s</code> before releasing locks—so any transaction starting afterward anywhere on
+        Earth is guaranteed a strictly larger timestamp (external consistency). Google’s uncertainty bound <code>ε</code>{' '}
+        is quoted up to 7 ms (CockroachDB post) <em>(verified)</em>. <code>PENDING_COMMIT_TIMESTAMP()</code> stamps that
+        exact commit time into a column <em>(unverified name)</em>, but never make it the leading primary-key column or all
+        writes hammer the newest range split (M01).
       </>
     ),
   },
@@ -223,10 +245,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Spanner is range-partitioned, so monotonically increasing keys hot-spot (M01). It recommends UUIDv4 or a
-        bit-reversed positive sequence, deliberately giving up the locality this chapter praises; the right key depends on
-        the storage engine <em>(unverified function names)</em>. Time-ordered primary keys on hash-free range stores: see
-        M01.
+        Because Spanner splits tables into contiguous key-range shards, monotonically increasing keys concentrate every
+        write onto the single rightmost split (M01). Spanner therefore recommends UUIDv4 or a bit-reversed positive
+        sequence (reversing the binary bits of <code>1, 2, 3…</code> scatters consecutive numbers evenly across the entire
+        64-bit keyspace)—deliberately trading away single-node B-tree locality for horizontal write spread. The right key
+        always depends on the storage engine <em>(unverified function names)</em>.
       </>
     ),
   },
@@ -247,8 +270,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Smears leap seconds over 24 h (≈11.6 ppm) <em>(unverified)</em>. Never mix smeared and non-smeared upstreams in one
-        fleet: during the smear window the two groups disagree by up to 0.5 s.
+        Instead of repeating <code>23:59:59</code> on a leap second, Google’s NTP servers run every clock ~11.6 parts per
+        million slower across a 24-hour window (noon to noon) so the extra second disappears smoothly with zero backward
+        step <em>(unverified)</em>. The critical rule is fleet uniformity: never mix smeared and standard UTC upstreams, or
+        the two halves of your fleet drift up to 0.5 s apart right in the middle of the smear window.
       </>
     ),
   },
@@ -269,12 +294,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        chrony slews small offsets and steps only under <code>makestep</code> (commonly “step if &gt; 1 s in the first 3
-        updates”) <em>(unverified default)</em>; disabling steps entirely means a large offset takes hours to slew. Meta’s
-        PTP deployment reports end-to-end ≈ 92 ns, keeps Time Card-to-NIC offset within ±50 ns, and its{' '}
-        <code>fbclock</code> API returns <code>earliest_ns</code>, <code>latest_ns</code> and a window of uncertainty
-        rather than “now”; commit-wait reads were roughly 100× faster than with NTP <em>(all verified)</em>. Running it
-        means GNSS antennas, Time Cards, holdover and monitoring.
+        <code>chrony</code> normally corrects small clock drift by slewing (gently speeding up or slowing down the clock)
+        and only jumps abruptly when <code>makestep</code> permits it (commonly “step if offset &gt; 1 s during the first 3
+        updates at boot”) <em>(unverified default)</em>; turning off stepping altogether means a huge offset after a VM
+        restore takes hours to slew away. At hardware scale, Meta’s Precision Time Protocol (PTP) rollout achieves ~92 ns
+        end-to-end accuracy, holds Time Card-to-NIC offset within ±50 ns, and exposes <code>fbclock</code> returning{' '}
+        <code>earliest_ns</code>, <code>latest_ns</code>, and an uncertainty window instead of “now”—cutting commit-wait
+        read latency roughly 100× compared with NTP <em>(all verified)</em>. Self-operating PTP requires rooftop GNSS
+        antennas, PCIe Time Cards, oscillator holdover during GPS outages, and dedicated clock monitoring.
       </>
     ),
   },
@@ -295,11 +322,14 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        1 sign + 41-bit ms (≈ 69.7 years from a custom epoch) + 10-bit worker + 12-bit sequence = 4,096 ids/ms/node. The
-        worker id is the coordination you cannot skip: lease it (etcd/ZooKeeper/a DB row with TTL) and release it on
-        shutdown; lease fencing is M15. Pick a rollback policy (wait with a cap, refuse, or logical). Sonyflake uses 10 ms
-        units and 16-bit machine ids for a longer lifetime at lower per-node rate <em>(unverified)</em>. The Twitter
-        announcement post was not reachable when the spec was written (HTTP 403) and is not cited.
+        Packs 1 sign bit + 41-bit ms offset (≈ 69.7 years from a custom epoch) + 10-bit worker ID (1,024 slots) + 12-bit
+        per-ms sequence = 4,096 IDs/ms/node into a single 8-byte <code>BIGINT</code>. The worker ID is the hidden
+        coordination step you cannot skip: lease it from etcd, ZooKeeper, or a DB row with a TTL, renew on a monotonic
+        timer, and release on shutdown (fencing zombie lease holders belongs to M15). Always implement an explicit rollback
+        policy—wait with a strict cap (e.g. ≤ 100 ms), refuse and fail over, or hold <code>max(last, now)</code>.
+        Sonyflake uses 10 ms ticks and 16-bit machine IDs to buy a 174-year lifetime and 65k nodes at a lower per-node
+        burst rate <em>(unverified)</em>. The Twitter announcement post was not reachable when the spec was written (HTTP
+        403) and is not cited.
       </>
     ),
   },
@@ -320,12 +350,15 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        RFC 9562 (May 2024) defines <code>unix_ts_ms</code> (48 bits) + <code>ver</code> + <code>rand_a</code> (12) +{' '}
-        <code>var</code> + <code>rand_b</code> (62) <em>(verified)</em>. Monotonicity within a millisecond is optional: a
-        dedicated counter, a randomly seeded counter, or sub-ms clock bits in <code>rand_a</code>, and “counter rollovers
-        MUST be handled by the application” <em>(verified)</em>. The RFC “makes no requirement or guarantee about how close
-        the clock value needs to be to the actual time” <em>(verified)</em>: a v7 id is a sort hint, not a timestamp you can
-        trust. Leaks creation time. PostgreSQL 18 added a native <code>uuidv7()</code> <em>(unverified)</em>.
+        Standardised by RFC 9562 (May 2024) as <code>unix_ts_ms</code> (48 bits) + <code>ver</code> (4) +{' '}
+        <code>rand_a</code> (12) + <code>var</code> (2) + <code>rand_b</code> (62) <em>(verified)</em>—giving append-friendly
+        B-tree locality with zero worker-ID leasing. Strict ordering within the same millisecond is optional: libraries
+        either pack a monotonic counter (fixed or randomly seeded) or sub-ms clock bits into <code>rand_a</code>, and the
+        RFC warns that “counter rollovers MUST be handled by the application” <em>(verified)</em>. Crucially, the RFC
+        “makes no requirement or guarantee about how close the clock value needs to be to the actual time”{' '}
+        <em>(verified)</em>: treat a v7 ID as a storage sort hint, never as an authoritative event timestamp. Because the
+        prefix encodes Unix time, it leaks creation timestamps publicly. PostgreSQL 18 added a native <code>uuidv7()</code>{' '}
+        <em>(unverified)</em>.
       </>
     ),
   },
@@ -346,9 +379,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        RFC 9562 itself calls out UUIDv4’s “poor database-index locality” <em>(verified)</em>. Right choice on
-        range-sharded stores (Spanner, Bigtable-style) and for unguessable public ids; wrong choice as the clustered
-        primary key of a large single-node B-tree (InnoDB, SQL Server clustered index, Postgres PK).
+        Pure randomness (122 bits of entropy) means zero clock dependency and unguessable public identifiers—and RFC 9562
+        itself calls out UUIDv4’s “poor database-index locality” <em>(verified)</em>. It is the right primary key on
+        range-sharded distributed stores (Spanner, Bigtable-style) where sequential keys would hot-spot one split, and the
+        wrong primary key on a large single-node B-tree (InnoDB clustered table, SQL Server clustered index, or Postgres
+        PK) where random inserts thrash the buffer pool.
       </>
     ),
   },
@@ -369,9 +404,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Time-prefixed at second resolution with a per-process random and an incrementing counter{' '}
-        <em>(unverified layout)</em>: unique without coordination, roughly time-ordered across processes only to the
-        second.
+        Packs a 4-byte Unix-second prefix, a 5-byte per-process random value, and a 3-byte incrementing counter into 12
+        bytes <em>(unverified layout)</em>. That keeps inserts roughly append-only with zero central coordination, but
+        cross-process ordering only holds to the nearest whole second—events inside the same second sort arbitrarily by
+        their random process bytes.
       </>
     ),
   },
@@ -392,12 +428,15 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Transactions get HLC timestamps; a read that sees a value within <code>[ts, ts + max offset]</code> restarts at a
-        higher timestamp, never more than once per node and never for longer than the uncertainty interval (a 2 ms read can
-        become 4 ms) <em>(verified)</em>. Nodes compare offsets periodically and <strong>self-terminate</strong> if the
-        configured maximum is exceeded <em>(verified)</em>. Default max offset value not confirmed when the spec was
-        written <em>(unverified: commonly 500 ms)</em>. <code>unique_rowid()</code> is time + node id, which hot-spots
-        ranges like any monotonic key (prefer UUID for PKs on CockroachDB) <em>(unverified guidance)</em>.
+        Every transaction receives an HLC timestamp. Without atomic clocks, a read that encounters a value written inside
+        its uncertainty window <code>[ts, ts + max offset]</code> cannot tell if that write happened before or after the
+        read began, so it restarts at a higher timestamp—at most once per node and never for longer than the uncertainty
+        interval (for instance, a 2 ms read becomes 4 ms) <em>(verified)</em>. To keep that bound honest, nodes compare
+        clocks periodically and <strong>self-terminate</strong> if their offset exceeds the configured max{' '}
+        <em>(verified)</em>, preventing one fast node from dragging the whole cluster forward. Default max offset was not
+        confirmed when the spec was written <em>(unverified: commonly 500 ms)</em>. Separately,{' '}
+        <code>unique_rowid()</code> packs time + node ID, which hot-spots range splits like any monotonic key—so
+        CockroachDB recommends random UUIDs for distributed PKs <em>(unverified guidance)</em>.
       </>
     ),
   },
@@ -417,27 +456,27 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Request, trace and run ids',
-    text: 'LLM gateways issue a request id per call that flows into billing, traces and eval logs. Time-sortable ids (UUIDv7) let the lakehouse prune partitions by id range and keep the request-log index append-only at 100k+ calls/s; UUIDv4 there reproduces the index-I/O preset. W3C trace ids are random by design; do not sort traces by them.',
+    text: 'LLM gateways mint a request ID per inference call that flows into billing, distributed traces, and eval tables. Time-sortable IDs (UUIDv7) let lakehouse queries skip old partitions by ID range and keep operational request-log B-trees append-only at 100k+ calls/s; using UUIDv4 reproduces the exact buffer-pool thrash in the simulator. W3C trace IDs are intentionally random—never sort trace events by trace ID.',
   },
   {
     concept: 'Token metering and billing',
-    text: 'Usage events are stamped on the inference node’s clock. Skew or a step back can land a request in the wrong billing hour or month; meter on a server-assigned, monotonic per-tenant sequence and treat wall time as a label. (Event-time windows and late data: M19.)',
+    text: 'Usage records are often stamped on the inference worker’s local wall clock. Clock skew or an NTP step back can drop a request into the wrong billing hour or invoice month; meter using a server-assigned, monotonic per-tenant sequence and treat wall time as a display label. (Event-time windows and late data are covered in M19.)',
   },
   {
     concept: 'Multi-agent and tool-call ordering',
-    text: 'Agents exchanging messages across services need causal order (“tool result after tool call”), not wall-clock order. Carry a Lamport/HLC counter or a per-conversation sequence number in every message; idempotency keys for tool calls should be generated once by the caller (UUIDv7) and reused on retry.',
+    text: 'Agents exchanging messages across microservices need causal order (“tool result comes after tool call”), not best-effort wall-clock order. Propagate a Lamport/HLC counter or a per-conversation sequence number in every message header, and have the caller mint one UUIDv7 idempotency key per tool call so retries do not re-execute side effects.',
   },
   {
     concept: 'Training checkpoints and data loaders',
-    text: 'The global step is a logical clock. Checkpoint names, LR schedules and resume logic keyed on wall time break after a node restore; keyed on step they do not.',
+    text: 'The training global step counter is a logical clock: every worker agrees on step 42,000 even when host clocks disagree. Checkpoint filenames, learning-rate schedules, and resume logic keyed on wall time break after a node restore or NTP jump; keyed on global step they stay deterministic.',
   },
   {
     concept: 'Cluster traces and collectives',
-    text: 'Merging per-GPU traces to find the straggler in an all-reduce needs clocks aligned to well under the step time; ms-class NTP can make a fast rank look slow. This is one reason PTP-class sync (Meta’s rollout) is spreading into training clusters.',
+    text: 'Merging GPU profiler traces across hundreds of hosts to pinpoint which rank stalled an all-reduce requires clocks aligned well below step latency (microseconds, not milliseconds). Millisecond-class NTP makes a fast GPU look like the straggler—a major reason hardware PTP (like Meta’s rollout) is spreading into AI training clusters.',
   },
   {
     concept: 'Vector-store and KV-cache keys',
-    text: 'Prefix-cache and embedding keys should be content hashes, not time-based ids: identical prompts must map to the same key on every node regardless of clock.',
+    text: 'Prefix-cache entries and document-embedding keys should be deterministic content hashes (e.g., SHA-256 of normalized prompt tokens), never time-based IDs: identical prompts must map to the exact same cache key on every worker regardless of local clock state.',
   },
 ];
 
@@ -532,19 +571,25 @@ export const flaws: DesignFlaw[] = [
     category: 'Uniqueness',
     comment: (
       <>
-        With 120 pods choosing from 1,024 ids, P(at least two share one) = <code>1 − exp(−120·119/2048)</code> ≈ 99.9%, and
-        every deploy or scale-up rolls the dice again. Two pods sharing a worker id at 125 ids/s each issue the same{' '}
-        <code>(ms, seq=0)</code> in ≈1.4% of milliseconds: ~14 duplicate order ids per second, ~1.2M a day, each one either a
-        failed insert at checkout or, worse, two customers’ orders merged by an upsert. “No coordination service needed” is
-        the bug: Snowflake moves coordination from every id to every pod start, it does not remove it.
+        Because of the{' '}
+        <HintTerm hint="With n nodes picking randomly from W slots, pairs grow as n(n−1)/2, so collision probability hits 1 − exp(−n(n−1) / 2W) far sooner than intuition suggests.">
+          birthday collision
+        </HintTerm>{' '}
+        bound, 120 pods picking from 1,024 slots have <code>P(at least two share an ID) = 1 − exp(−120·119/2048) ≈ 99.9%</code>
+        —and every deploy or autoscale rolls the dice again. Once two pods share the same worker ID at 125 IDs/s each, both
+        mint <code>(ms, seq=0)</code> in ≈1.4% of milliseconds: roughly 14 duplicate order IDs every second (~1.2M/day).
+        Each duplicate either crashes a checkout insert with a PK violation or, far worse, silently overwrites another
+        customer’s order via an upsert. “No coordination service needed” is the exact misconception: Snowflake shifts
+        coordination from every ID to every pod boot—it does not eliminate it.
       </>
     ),
     fix: (
       <>
-        Lease worker ids: a row per id in the existing Postgres (or etcd/ZooKeeper) claimed with a TTL and renewed; release
-        on shutdown; refuse to issue ids without a live lease. Fencing a pod whose lease expired during a GC pause is the
-        M15 problem: at minimum stop issuing ids once the lease is past its TTL by the local monotonic clock. Alarm on lease
-        churn. If 64 bits are not required, UUIDv7 removes the worker id entirely.
+        Lease worker IDs from a shared store: keep 1,024 rows in the existing Postgres (or keys in etcd/ZooKeeper), claim
+        one with a TTL at startup, renew it on a monotonic timer, release it on clean shutdown, and refuse to mint IDs if
+        the lease lapses. Hard storage-side fencing for a pod frozen in GC belongs to M15—at minimum, stop minting locally
+        as soon as the monotonic clock passes the lease TTL, and alert on lease churn. If you do not strictly need 64-bit
+        integers, RFC 9562 UUIDv7 removes worker-ID leasing altogether.
       </>
     ),
   },
@@ -555,20 +600,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Clock rollback',
     comment: (
       <>
-        Clocks do go backwards: chrony steps on large offsets, leap seconds repeat a second on non-smeared sources, VM
-        pause/restore resumes with stale time. When the pod clock reads 2 s earlier, this generator reissues every
-        millisecond of those 2 s with the sequence starting at 0 again, colliding with ids it already handed out. Logging a
-        warning changes nothing for the customer whose order id now belongs to someone else. Cloudflare’s 2017 leap-second
-        outage came from exactly this assumption (“time differences are never negative”).
+        Wall clocks move backward in production: <code>chrony</code> steps on large offsets, non-smeared NTP repeats a
+        second during a leap second, and paused/migrated VMs wake up with stale time. If a pod’s clock steps back 2 s, a
+        generator that merely logs a warning walks straight back through those 2,000 milliseconds with its sequence
+        restarting at <code>seq = 0</code>—reissuing identical IDs it already handed out two seconds ago. Warning logs do
+        not prevent duplicate order IDs. Cloudflare’s 2017 leap-second DNS outage happened for the same root reason
+        (assuming wall-clock differences are never negative).
       </>
     ),
     fix: (
       <>
-        Pick an explicit policy: keep <code>last_ms</code> and on <code>now &lt; last_ms</code> either wait (cap at e.g. 100
-        ms, then fail over to another pod) or use <code>max(last_ms, now)</code> with the sequence carrying on (logical
-        clock; ids briefly ahead of real time). Never trust. Configure chrony to slew after boot, use one leap-smearing
-        upstream for the whole fleet, measure durations with the monotonic clock, and alert on <code>now &lt; last_ms</code>{' '}
-        events.
+        Enforce an explicit rollback policy around a stored <code>last_ms</code>: when <code>now &lt; last_ms</code>,
+        either spin-wait up to a tight cap (e.g. ≤ 100 ms) and then refuse/drain the pod so the load balancer retries
+        elsewhere, or switch to logical mode <code>max(last_ms, now)</code> so the sequence keeps advancing (trading brief
+        forward drift for zero dupes and zero stall). Never blindly trust the stepped clock. Configure <code>chrony</code>{' '}
+        to slew-only after boot, standardize the entire fleet on one leap-smearing source, measure timeouts with the
+        monotonic clock, and page on repeated <code>now &lt; last_ms</code> events.
       </>
     ),
   },
@@ -579,19 +626,22 @@ export const flaws: DesignFlaw[] = [
     category: 'Ordering',
     comment: (
       <>
-        The id timestamp is the <em>generating pod’s</em> clock at generation time. <code>order_created</code> from the
-        order service and <code>payment_captured</code> from the payment service are minted on different pods; with a few
-        ms of skew (chrony’s “few milliseconds” is a hope, not a bound) and a capture that follows within milliseconds, the
-        capture can get the smaller id. The ledger then applies capture before create. Retries make it worse: a retried
-        create gets a new, later id. This is not a last-write-wins question; it is causal order between different events.
+        A Snowflake ID only records the <em>minting pod’s</em> local wall clock when the ID was created. Here,{' '}
+        <code>order_created</code> is minted on an Order pod while <code>payment_captured</code> is minted milliseconds
+        later on a Payment pod. Because NTP (“within a few milliseconds”) is an informal target rather than a hard bound,
+        any skew larger than the gap between create and capture gives <code>payment_captured</code> a smaller ID than{' '}
+        <code>order_created</code>—causing the ledger to apply the capture before the order exists. Retries compound this
+        when a retried create mints a fresh, later ID. (Notice this is cross-event causal ordering, distinct from
+        last-write-wins replication conflicts in B1/B2.)
       </>
     ),
     fix: (
       <>
-        Order per entity, not globally: give each order a version or per-order sequence number assigned by the order’s owner
-        (<code>UPDATE ... SET version = version + 1</code>), and have the ledger apply events in version order and buffer
-        gaps. If cross-service causality is needed, propagate a Lamport/HLC timestamp in the event headers. Keep the
-        Snowflake id for uniqueness and coarse time-range scans only.
+        Use per-entity ordering instead of global ID sorting: have the owning service increment a monotonic{' '}
+        <code>version</code> column on the order row (<code>UPDATE orders SET version = version + 1</code>), attach that
+        version to every event, and make the ledger apply events in version order while buffering gaps. When true
+        cross-service causality is required without a single owner, propagate a Lamport or HLC timestamp in RPC/event
+        headers. Reserve Snowflake IDs for uniqueness and coarse time-range queries only.
       </>
     ),
   },
@@ -602,18 +652,21 @@ export const flaws: DesignFlaw[] = [
     category: 'Index locality',
     comment: (
       <>
-        In InnoDB the primary key <em>is</em> the table: rows are stored in PK order. A random UUIDv4 sends each insert to a
-        random leaf page of the whole table, so once payment attempts outgrow the buffer pool (billions of rows within weeks
-        at 15k/s peak), most inserts read a page from disk, pages split 50/50 and sit ~69% full, and every secondary index
-        stores the 36-byte PK as its row pointer. Insert p99 and replica lag rise slowly until they don’t.
+        In MySQL InnoDB, the primary key B-tree <em>is</em> the table: full row payloads live directly inside the PK leaf
+        pages in PK order. Inserting a random UUIDv4 sends every new payment attempt to a random page across the entire
+        table. Once the table outgrows the InnoDB buffer pool (billions of rows within weeks at 15k/s peak), nearly every
+        insert requires a random disk read first, splits leaf pages 50/50 (leaving pages ~69% full), and bloats every
+        secondary index because InnoDB appends the full 36-byte <code>CHAR(36)</code> PK onto every secondary index entry
+        as its row pointer. Insert p99 and replica lag degrade quietly at first, then hit a cliff once RAM fills.
       </>
     ),
     fix: (
       <>
-        Use the new Snowflake id (8-byte <code>BIGINT</code>) as the clustered PK and keep the client’s UUID as a{' '}
-        <code>UNIQUE</code> idempotency key stored as <code>BINARY(16)</code>, not <code>CHAR(36)</code> (that unique index is
-        still random, but narrower and separate from the row data). Alternatively have clients send UUIDv7. Load-test
-        inserts at 3× the projected row count with a production-sized buffer pool.
+        Make the 8-byte time-ordered Snowflake <code>BIGINT</code> the InnoDB clustered primary key so inserts append
+        cleanly to the rightmost page and secondary indexes stay narrow. Keep the client’s UUIDv4 idempotency token in a
+        separate <code>UNIQUE</code> column stored compactly as <code>BINARY(16)</code> instead of <code>CHAR(36)</code>{' '}
+        (that secondary lookup is still random, but far smaller and decoupled from full row storage)—or have clients send
+        UUIDv7. Always load-test inserts at 3× projected row count against a production-sized buffer pool.
       </>
     ),
   },
@@ -642,7 +695,7 @@ export const estimate: EstimationExercise = {
       unit: 'year',
       answer: 2089,
       tolerance: 1.001,
-      hint: '2^41 ms ≈ 2.2 × 10^12 ms. Divide by ms per year (3.156 × 10^10).',
+      hint: '2^41 ms ≈ 2.2 × 10^12 ms. Divide by ms per year (3.156 × 10^10), then add to 2020.',
     },
     {
       id: 'headroom',
@@ -650,7 +703,7 @@ export const estimate: EstimationExercise = {
       unit: '×',
       answer: 1024,
       tolerance: 1.2,
-      hint: 'One pod can issue 4,096 ids per ms. 1.2M ÷ 300 = 4,000/s = 4 per ms.',
+      hint: 'One pod can mint 2^12 = 4,096 ids/ms (4.096M/s). Divide by per-pod rate: 1.2M ÷ 300 = 4,000/s (4/ms).',
     },
     {
       id: 'collision',
@@ -658,7 +711,7 @@ export const estimate: EstimationExercise = {
       unit: '%',
       answer: 35,
       tolerance: 1.3,
-      hint: 'Birthday bound: 1 − exp(−n(n−1) / (2 × 1024)).',
+      hint: 'Birthday bound with n = 30 and W = 1,024 slots: 1 − exp(−n(n−1) / (2 × 1024)), expressed as %.',
     },
     {
       id: 'dupes',
@@ -666,7 +719,7 @@ export const estimate: EstimationExercise = {
       unit: 'ids',
       answer: 8000,
       tolerance: 1.5,
-      hint: 'The pod reissues each ms of the 2 s window; it issued ~4 ids per ms the first time.',
+      hint: 'The pod minted ~4 ids/ms (seq 0–3) originally; stepping back 2,000 ms reissues every one of those slots.',
     },
     {
       id: 'indexgb',
@@ -674,34 +727,39 @@ export const estimate: EstimationExercise = {
       unit: 'GB',
       answer: 81,
       tolerance: 1.3,
-      hint: '(16 + 12) bytes × 2B ÷ 0.69.',
+      hint: 'Each UUIDv4 entry is (16 + 12) = 28 bytes. Multiply by 2B rows and divide by 0.69 leaf fill.',
     },
   ],
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Overflow: <code>2^41 = 2,199,023,255,552 ms</code>; <code>÷ 31,557,600,000 ms/year = 69.7 years</code>;{' '}
-        <code>2020 + 69.7 ≈ 2089</code>. Choosing a recent custom epoch is why Snowflake fits in 41 bits; using the Unix
-        epoch would have overflowed in 2039.
+        <strong>Timestamp overflow:</strong> <code>2^41 = 2,199,023,255,552 ms</code> ÷{' '}
+        <code>31,557,600,000 ms/year = 69.7 years</code> → <code>2020 + 69.7 ≈ 2089</code>. Picking a recent custom epoch
+        is why 41 bits suffices; starting from the 1970 Unix epoch would overflow in 2039.
       </li>
       <li>
-        Headroom: <code>4,096 × 1,000 = 4.096M ids/s per pod</code>; per-pod rate <code>1.2M ÷ 300 = 4,000/s</code>;{' '}
-        <code>≈ 1,024×</code>. Sequence bits are far from the bottleneck; you could trade 2–4 of them for worker bits if the
-        fleet may exceed 1,024 pods.
+        <strong>Sequence headroom:</strong> 12 bits allows <code>4,096 IDs/ms = 4.096M IDs/s</code> per pod. At peak, each
+        of the 300 pods only handles <code>1.2M ÷ 300 = 4,000 IDs/s</code> (<code>4/ms</code>), leaving{' '}
+        <code>4,096 ÷ 4 = 1,024×</code> headroom. Because sequence bits are rarely the limit, you can safely trade 2–3
+        sequence bits for extra worker bits if the fleet will grow past 1,024 pods.
       </li>
       <li>
-        Collision: <code>30 × 29 / 2048 = 0.425</code>; <code>1 − e^(−0.425) = 0.346 ≈ 35%</code>. At 300 pods it is{' '}
-        <code>1 − e^(−43.8) ≈ 100%</code>. Random worker ids are not an option at this size: lease them.
+        <strong>Canary worker-ID collision:</strong> With <code>n = 30</code> pods across <code>W = 1,024</code> slots, the
+        birthday exponent is <code>30 × 29 / (2 × 1,024) = 0.425</code>, so{' '}
+        <code>1 − e^(−0.425) = 0.346 ≈ 35%</code>. At the full 300 pods it hits <code>1 − e^(−43.8) ≈ 100%</code>. Random
+        worker IDs fail even in small canaries—always lease them.
       </li>
       <li>
-        Duplicates: per ms the pod had issued <code>k = 4</code> ids (seq 0–3); after the step it reissues seq 0–3 for each
-        of the 2,000 ms: <code>4 × 2,000 = 8,000</code> duplicates. With a wait policy: 0 duplicates and a 2 s pause on one
-        pod (≈ 8,000 delayed ids).
+        <strong>Rollback duplicates:</strong> Each millisecond the pod minted <code>k = 4</code> IDs (<code>seq 0–3</code>
+        ). Stepping back 2 s (<code>2,000 ms</code>) and trusting the clock causes it to reissue <code>seq 0–3</code> for
+        every one of those milliseconds: <code>4 × 2,000 = 8,000</code> duplicate IDs. A Wait policy produces 0 duplicates
+        while pausing that one pod for 2 s (~8,000 delayed requests).
       </li>
       <li>
-        Index: UUIDv4 <code>28 B × 2 × 10^9 ÷ 0.69 ≈ 81 GB</code>; 8-byte id <code>20 B × 2 × 10^9 ÷ 0.90 ≈ 44 GB</code>.
-        Size is the small part: the random one also needs most of those 81 GB in the buffer pool to avoid a disk read per
-        insert.
+        <strong>B-tree PK index size:</strong> UUIDv4 is 16 B + 12 B overhead = 28 B at 69% fill →{' '}
+        <code>28 B × 2 × 10^9 ÷ 0.69 ≈ 81 GB</code>. An 8-byte Snowflake key is 20 B at 90% fill →{' '}
+        <code>20 B × 2 × 10^9 ÷ 0.90 ≈ 44 GB</code>. Raw disk size is only half the story: UUIDv4 also needs most of that
+        81 GB pinned in RAM to avoid a random disk read on every insert.
       </li>
     </ol>
   ),
@@ -724,33 +782,33 @@ export const drills: DefendExercise[] = [
         criterion: 'Mechanism',
         midLevel: '“The table is big, add an index.”',
         signal:
-          'Random keys hit random leaves; once the index exceeds the buffer pool, inserts become disk reads; each insert dirties a different page, and the first touch after a checkpoint writes a full-page image to WAL.',
+          'Explains the B-tree cliff: random UUIDv4 keys land on random leaf pages across the whole index. Once index size passes shared_buffers, inserts stall on random disk reads, dirty a different 8 KB page on every write, and trigger Postgres full-page images (FPW) in WAL on the first write to each page after a checkpoint—exploding WAL volume and replica lag.',
         redFlag: '“VACUUM more often.”',
       },
       {
         criterion: 'Quantify',
         signal:
-          'Index size vs shared_buffers, pages dirtied per checkpoint (min(pages, qps × 300) vs sequential), FPW share of WAL from pg_stat_wal.',
+          'Compares PK index size (~61 GB) against shared_buffers RAM, estimates dirtied pages per 5-min checkpoint (min(total pages, qps × 300) vs append-only), and checks FPW share in pg_stat_wal and hit ratio in pg_statio_user_indexes.',
       },
       {
         criterion: 'Fix',
         midLevel: '“Switch to UUIDv7” with no migration plan.',
         signal:
-          'Time-ordered key (bigint identity or UUIDv7) for new rows; keep the UUID as a unique secondary if it is public; consider wal_compression and longer checkpoints as stop-gaps.',
+          'Switches new rows to a time-ordered key (UUIDv7 or bigint identity) so writes stay on the hot rightmost leaf; keeps UUIDv4 as a secondary UNIQUE index only if externally referenced; cites wal_compression and longer checkpoint_timeout as immediate WAL stop-gaps.',
       },
       {
         criterion: 'Migration',
         signal:
-          'New column + backfill + dual-write, or new partitions keyed by v7 while old ones age out; foreign keys and clients that parse ids.',
+          'Gives a zero-downtime path: time-partitioned table where new monthly partitions default to UUIDv7 while legacy partitions stay UUIDv4 and age out, or dual-write + backfill a new PK column while auditing foreign keys and API clients that parse UUID formats.',
       },
       {
         criterion: 'Trade-off',
         signal:
-          'Names v7’s creation-time leak and, if the table moves to a range-sharded store, the right-most hot spot (M01).',
+          'Calls out that UUIDv7 leaks creation timestamps publicly and—if the workload later migrates to a range-sharded store like Spanner—would create a rightmost write hot spot (M01).',
       },
     ],
     modelAnswer:
-      'Index ≈ 1.5B × 28 B ÷ 0.69 ≈ 61 GB vs e.g. 16 GB shared_buffers → ~75% insert misses; WAL dominated by full-page images (one 8 KB image per insert-touched page per checkpoint). Fix: UUIDv7 default for new rows (still 16 bytes, so FK columns unchanged), monthly partitions so the hot set is the newest partition, keep v4 on old partitions; verify with pg_stat_wal and the pg_statio_user_indexes hit ratio.',
+      'At 1.5B rows, the UUIDv4 PK index is ~1.5B × (16 + 12 B) ÷ 0.69 ≈ 61 GB. Once that outgrows RAM (say 16 GB shared_buffers), ~75% of inserts miss cache and read a random leaf page from disk. Worse, each insert dirties a different 8 KB page, and Postgres writes an 8 KB full-page image (FPW) to WAL the first time any page is touched after a checkpoint—tripling WAL volume and saturating replica replay. Short-term relief: enable wal_compression and stretch checkpoint intervals. Permanent fix: default new rows to RFC 9562 UUIDv7 (still 16 bytes, so foreign keys and schemas stay compatible) and partition by month so only the newest partition stays hot while old UUIDv4 partitions age out. Verify via pg_stat_wal (wal_fpi) and pg_statio_user_indexes.',
   },
   {
     id: 'mastery-07-clocks-and-ids-clock-went-backwards',
@@ -765,31 +823,32 @@ export const drills: DefendExercise[] = [
         criterion: 'Policy',
         midLevel: '“Wait until the clock catches up” for every case.',
         signal:
-          'Never trust; small steps → wait with a cap (e.g. ≤ 100 ms) or logical max(last, now); large steps → refuse and drain the pod.',
-        redFlag: '“Log and continue.”',
+          'Never trusts a stepped-back clock. Splits by magnitude: tiny steps (≤ 100 ms) spin-wait or run logical max(last, now); multi-second or 1 h steps refuse requests, fail health checks, and let the load balancer retry on healthy pods.',
+        redFlag: '“Log a warning and continue.”',
       },
       {
         criterion: 'Why not wait forever',
         signal:
-          'A 1 h correction means 1 h of stall; a forward jump that was then corrected looks identical from the generator’s side.',
+          'Points out that a 1 h correction (or a clock that ran 1 h fast before NTP fixed it) stalls that pod for a full hour under uncapped Wait, queueing every caller until timeouts cascade.',
       },
       {
         criterion: 'Prevention',
         signal:
-          'Slew not step after boot (makestep only at startup), one leap-smearing source fleet-wide (mixing causes 0.5 s disagreement), monotonic clock for durations and lease expiry, a health check that fails a pod with offset > threshold.',
+          'Configures chrony to slew-only after boot (makestep only at startup), standardizes on one leap-smearing source fleet-wide (mixing smears splits clocks by 0.5 s), uses a monotonic clock for durations and lease TTL checks, and fails pod readiness when clock offset exceeds threshold.',
       },
       {
         criterion: 'Persistence',
-        signal: 'Persist a high-water mark (or reserve a few seconds ahead) so a restart with a slow clock cannot reissue.',
+        signal:
+          'Persists a timestamp high-water mark (or reserves a few seconds ahead on disk/lease store) so a pod that crashes and restarts with a slow clock cannot reissue IDs from before the reboot.',
       },
       {
         criterion: 'Detection',
         signal:
-          'Metrics: rollback events, max observed offset (ClockBound/chrony tracking), duplicate-key violations downstream as a canary.',
+          'Tracks rollback counter metrics, max observed clock offset (via ClockBound or chrony tracking), and treats any downstream duplicate-key error as a high-severity canary alert.',
       },
     ],
     modelAnswer:
-      'The generator keeps last_ms; if now ≥ last it proceeds normally; if last − now ≤ 100 ms it spin-waits; otherwise it switches to logical mode for ≤ 1 s, then marks itself unhealthy and stops issuing, and the load balancer retries on another pod. The worker id lease must outlive the pod’s last issued ms, and on start it persists a last_ms + 5 s reservation. chrony: slew-only after boot, Amazon Time Sync or a smeared source, alert on offset > 10 ms.',
+      'Each pod tracks last_ms in memory. When now >= last_ms it mints normally. If last_ms − now ≤ 100 ms (minor jitter), it spin-waits briefly until the clock catches up. For larger steps (2 s NTP step, non-smeared leap second, or a VM resumed 1 h behind), it either runs logical mode max(last_ms, now) for ≤ 1 s or immediately refuses requests and fails readiness so the load balancer retries on the other 199 pods—never stalling an hour in uncapped Wait. On startup or lease claim, the pod reserves last_ms + 5 s as a persisted high-water mark so restarts cannot overlap old IDs. To make rollbacks rare: configure chrony to slew-only after boot, use one uniform leap-smearing time source fleet-wide, track lease expiry and timeouts on the monotonic clock, and alert whenever offset exceeds 10 ms.',
   },
   {
     id: 'mastery-07-clocks-and-ids-ordering-across-services',
@@ -804,27 +863,27 @@ export const drills: DefendExercise[] = [
         criterion: 'Separate the needs',
         midLevel: '“Use NTP and sort by timestamp.”',
         signal:
-          'History display tolerates ms disorder; the ledger needs per-order causal order; neither needs global real-time order.',
+          'Splits the two consumers: the human-facing history feed tolerates millisecond disorder, whereas the financial ledger requires strict per-order causal order—and neither requires global real-time total ordering across unrelated orders.',
       },
       {
         criterion: 'Mechanisms',
         signal:
-          'Per-entity version numbers from the owning service; Lamport/HLC propagated through events for cross-service causality; vector clocks only to detect concurrency (O(N) size).',
+          'Uses a per-order monotonic version number owned by the Order service (or Lamport/HLC timestamps propagated in event headers for cross-service causality); notes vector clocks are only needed to detect true concurrency and grow O(N) with node count.',
       },
       {
         criterion: 'TrueTime',
         signal:
-          'Explains commit wait (wait out ε so later commits anywhere get larger timestamps) and that it orders transactions in Spanner, not events produced by three other services’ clocks.',
+          'Explains TrueTime’s commit wait (holding locks until earliest > commit_ts so later commits anywhere get larger timestamps) and clarifies that it only orders transactions inside Spanner—not independent events stamped by three external services’ local clocks.',
         redFlag: '“TrueTime gives us global ordering of everything.”',
       },
       {
         criterion: 'Edge cases',
         signal:
-          'Retries that mint new ids, out-of-order delivery buffered by version gaps, clock skew in the display (label as approximate).',
+          'Accounts for retries minting fresh IDs/timestamps, out-of-order queue delivery (buffer by missing version number with a gap-timeout alarm), and labeling wall-clock display times as approximate.',
       },
     ],
     modelAnswer:
-      'A per-order version assigned by the order service (single writer per order); payment and shipping events reference the version they observed (causal link); the ledger applies in version order and buffers gaps with a timeout alarm; HLC in headers for cross-entity debugging; the history UI sorts by HLC and shows “≈”. Spanner only if the services’ state moves into Spanner transactions.',
+      'Separate the two requirements instead of paying for global real-time order. The ledger needs strict per-order causal order, which you get cheaply from a monotonic per-order version incremented by the Order service (single writer per order); Payment and Shipping events carry the version they acted upon so the ledger applies events in version order and buffers short gaps with an alert if a version never arrives. Propagate an HLC timestamp in event headers for cross-service debugging and sorting the approximate “order history” timeline (clearly treating wall time as approximate). Spanner’s TrueTime commit wait guarantees external consistency only for transactions committed inside Spanner—it cannot fix wall-clock skew across three independent microservices unless their state moves into Spanner transactions.',
   },
 ];
 
@@ -843,27 +902,28 @@ export const mcq: MultipleChoiceExercise = {
       id: 'clock-condition',
       text: 'If a happened-before b, then L(a) < L(b).',
       correct: true,
-      explanation: 'The clock condition: every send/receive increments past what was seen.',
+      explanation:
+        'True: this is the Lamport clock condition—every send attaches L and every receive jumps to max(local, received) + 1, so cause always gets a smaller number than effect.',
     },
     {
       id: 'proves',
       text: 'L(a) < L(b) proves a happened-before b.',
       explanation:
-        'Wrong: a and b may be concurrent. Lamport order is a total order consistent with causality, not a detector of it. Vector clocks detect concurrency.',
+        'False: the implication only goes one way. Events a and b might be completely independent (concurrent) on two hosts that never communicated. You need vector clocks to prove concurrency.',
     },
     {
       id: 'hlc-drift',
       text: 'An HLC timestamp stays within the maximum clock offset of the node’s physical time, unless a node with a bad clock is not ejected.',
       correct: true,
       explanation:
-        'HLC takes the max of what it hears, so one fast node drags everyone; systems pair it with a max-offset guard.',
+        'True: because HLC takes max(local, received), one rogue node running an hour fast drags every communicating peer an hour ahead unless a max-offset guard ejects it.',
     },
     {
       id: 'commit-wait',
       text: 'Spanner’s commit wait makes Lamport timestamps unnecessary inside Spanner because it waits until the commit timestamp is certainly in the past everywhere.',
       correct: true,
       explanation:
-        'Commit wait ≈ uncertainty ε gives external consistency for Spanner transactions; it does not order events outside Spanner.',
+        'True: waiting out TrueTime’s uncertainty bound ε guarantees external consistency across all Spanner transactions, though it does not order external events minted outside Spanner.',
     },
   ],
 };

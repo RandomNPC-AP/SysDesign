@@ -1018,18 +1018,19 @@ export function toResult(r: Run): SimulationResult {
       label: 'Hot tenant admitted',
       value: `${fmtRate(r.admAvg)}/s vs plan ${fmtRate(p.L)}/s · ideal ${fmtRate(r.idealAvg)}/s`,
       tone: 'neutral',
+      hint: 'Average requests/sec let through for the hot tenant across the 120 s run, compared against the configured plan limit L and an ideal zero-lag global sliding log.',
     },
     {
       label: 'Overshoot',
       value: `${fmtPct(r.overPct, 0)} over plan · worst ${p.W} s window ${fmtX(r.worst)} limit`,
       tone: worstTone,
-      hint: 'Overshoot = admitted above an ideal global sliding log, per aligned window; Worst window = most admitted in any W-second span ÷ L·W',
+      hint: 'Overshoot = extra requests admitted above an ideal global sliding log over aligned windows. Worst window = highest admitted count in any rolling W-second span divided by L·W (catches 2× fixed-window boundary bursts).',
     },
     {
       label: 'False rejections',
       value: `${fmtPct(r.falsePct, 0)} of allowed hot requests · innocent tenants ${fmtRate(r.innocentPeak)}/s rejected`,
       tone: falseTone,
-      hint: 'False rejection = rejected although the ideal limiter would have admitted',
+      hint: 'Requests wrongly returned 429 even though the tenant was under its global plan (e.g. static L÷3 shares under skew, or innocent tenants sharing a failing shard under fail-closed).',
     },
     {
       label: 'Limiter latency added',
@@ -1038,27 +1039,31 @@ export function toResult(r: Run): SimulationResult {
           ? 'none (local decision)'
           : `us ${r.reachLate[0] ? fmtMs(r.lat[0]) : 'timeout'} · eu ${r.reachLate[1] ? fmtMs(r.lat[1]) : 'timeout'} · ap ${r.reachLate[2] ? fmtMs(r.lat[2]) : 'timeout'}`,
       tone: hiTone(worstLat, 5, 50),
+      hint: 'Extra per-request wait time spent asking the limiter store before routing upstream: cross-region RTT (us-east 1 ms, eu-west 75 ms, ap-northeast 160 ms) plus Redis shard queueing delay. Zero in Local + async sync mode.',
     },
     {
       label: 'Limiter hot shard',
       value: `ρ ${r.rhoLate.toFixed(2)} · ${fmtRate(r.keyOpsLate)}/s ops on 1 key · ${fmtPct(r.timedOutPct, 0)} checks timed out`,
       tone: r.rhoLate < 0.8 ? 'ok' : r.rhoLate <= 1 ? 'warn' : 'bad',
+      hint: 'Load ratio ρ (ops/sec ÷ shard capacity) on the single Redis shard holding the hot tenant’s key. Rejected traffic still costs checks unless over-limit decisions are cached at the gateway; ρ > 1 causes timeouts for everyone on that shard.',
     },
     {
       label: 'Backend',
       value: `${(r.utilLate * 100).toFixed(0)}% of ${fmtRate(p.Cb)}/s`,
       tone: r.utilLate < 0.8 ? 'ok' : r.utilLate <= 1 ? 'warn' : 'bad',
-      hint: '> 100%: M23 shedding takes over (not modelled here)',
+      hint: 'Total admitted traffic (hot tenant + background tenants) as a % of backend capacity C_b. Above 100%, M23 load shedding and adaptive concurrency must protect the server (not modelled here).',
     },
     {
       label: 'Metering',
       value: `${fmtRate(r.uncounted)} requests admitted unchecked · ${fmtRate(r.overPlan)} over plan`,
       tone: r.uncounted < 1 ? 'ok' : 'warn',
+      hint: 'Requests let through while fail-open was active or the store was unreachable—these never touched a limiter counter, proving why billing must read durable gateway access logs rather than Redis counters.',
     },
     {
       label: 'Config',
       value: `v${r.cfgVersion} · blast radius ${r.blast.toFixed(0)} region-s${r.rolledBackAt !== null ? ' · rolled back at us' : ''}`,
       tone: r.blast > 0 ? 'bad' : 'ok',
+      hint: 'Active limit config version and cumulative region-seconds spent serving a bad push or expired config. Staged rollout + auto-rollback and keeping last-known-good config (static stability) shrink blast radius.',
     },
   ];
   return { nodes, edges, metrics, events: eventsOf(r) };

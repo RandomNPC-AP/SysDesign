@@ -1001,58 +1001,58 @@ export function toResult(m: Model, view: View): SimulationResult {
       .map((r) => `${RNAME[r]} ${m.regions[r].ttfb.toFixed(0)} ms`)
       .join(' · ');
     metrics = [
-      { label: 'Edge hit ratio', value: `${(m.Hall * 100).toFixed(0)}% (${regs})`, tone: hiTone(m.Hall, 0.85, 0.5), hint: 'Che approximation for LRU under Zipf, capped by a TTL bound' },
-      { label: 'Origin offload', value: `${fmtPct(m.offload)} · ${fmtRate(m.originRps)}/s reach origin`, tone: hiTone(m.offload, 0.95, 0.8), hint: 'origin share = (1 − edge hit) × (1 − shield hit)' },
-      { label: 'Origin load', value: `${fmtPct(m.rhoO)} of ${fmtRate(m.cap)}/s${m.originErr > 0 ? ` (${fmtPct(m.originErr)} 503)` : ''}`, tone: loTone(m.rhoO, 0.7, 1), hint: 'origin req/s ÷ per-prefix or fleet capacity' },
+      { label: 'Edge hit ratio', value: `${(m.Hall * 100).toFixed(0)}% (${regs})`, tone: hiTone(m.Hall, 0.85, 0.5), hint: 'Share of user requests served directly from the nearest edge PoP. Modeled via the Che LRU approximation under Zipf popularity skew, capped at λT/(1 + λT) when TTL expires long-tail items before reuse.' },
+      { label: 'Origin offload', value: `${fmtPct(m.offload)} · ${fmtRate(m.originRps)}/s reach origin`, tone: hiTone(m.offload, 0.95, 0.8), hint: 'Share of total traffic shielded from hitting your origin. Edge and shield misses multiply: origin share = (1 − H_edge) × (1 − H_shield).' },
+      { label: 'Origin load', value: `${fmtPct(m.rhoO)} of ${fmtRate(m.cap)}/s${m.originErr > 0 ? ` (${fmtPct(m.originErr)} 503)` : ''}`, tone: loTone(m.rhoO, 0.7, 1), hint: 'Current origin request rate divided by origin ceiling (e.g., S3 11k GET/s per partitioned prefix or app fleet cap). Above 100%, S3 returns 503 Slow Down or the fleet sheds traffic.' },
       {
         label: 'Purge blast radius',
         value: purgeValue,
         tone: !purging ? 'ok' : m.overloadS > 0 ? 'bad' : m.originPeak > 0.7 * m.cap ? 'warn' : 'ok',
-        hint: 'extra upstream fetches = resident objects × (1 − e^(−rate·t)) × herd factor 1 + λ·L',
+        hint: 'Sudden refill storm after invalidation: every purged (cache, object) pair refetches on its next request. Without request collapsing, concurrent misses multiply fetches by 1 + λ·L (M03 herd factor).',
       },
       {
         label: 'TTFB p95',
         value: m.noEdge ? 'n/a (no edge)' : `${fmtMs(m.worstTtfb)} (${m.worstRegion ? RNAME[m.worstRegion] : '–'})`,
         tone: m.noEdge ? 'bad' : loTone(m.worstTtfb, 100, 300),
-        hint: all || 'no edge',
+        hint: all ? `95th-percentile Time to First Byte across hits, shield hits, origin fetches, and reroutes — ${all}` : 'All edge regions are down; no edge can serve requests.',
       },
-      { label: 'Edge failover', value: failValue, tone: m.failedRegions.length === 0 ? 'ok' : m.windowMax < 60 ? 'warn' : 'bad', hint: 'GeoDNS: health check + TTL/2 mean; anycast: BGP convergence' },
+      { label: 'Edge failover', value: failValue, tone: m.failedRegions.length === 0 ? 'ok' : m.windowMax < 60 ? 'warn' : 'bad', hint: 'Time users keep hitting a dark edge region: GeoDNS waits for health checks + cached resolver TTL (mean TTL/2, worst TTL, plus over-holding resolvers); Anycast shifts traffic in seconds via BGP withdrawal.' },
       {
         label: 'User errors',
         value: `${fmtPct(m.userErr)}${m.euGray ? ` (EU gray failure ${fmtPct(m.euErr)})` : ''}`,
         tone: m.userErr === 0 && m.euErr === 0 ? 'ok' : m.userErr < 0.01 && m.euErr < 0.01 ? 'warn' : 'bad',
-        hint: 'origin errors × origin share (reduced by serve-stale) + shed + no-edge',
+        hint: 'Fraction of all user requests failing: origin 5xx weighted by origin share (cut by serve-stale-on-error) + traffic shed by overloaded neighbor edges + EU gray-failure misses.',
       },
       {
         label: 'Cost / month',
         value: `${fmtMoney(m.total$)} (CDN ${fmtMoney(m.cdn$)} · origin ${fmtMoney(m.origin$)} · shield ${fmtMoney(m.shield$)})`,
         tone: 'neutral',
-        hint: '$/GB delivered + origin transfer + GETs + shield request fees at 50% of the slider rate',
+        hint: 'Indicative monthly bill at 50% average-to-peak load: CDN egress ($/GB) + origin-to-CDN transfer ($0 same-cloud, $0.09/GB cross-cloud) + origin GET fees + shield request fees.',
       },
     ];
   } else {
     const unread = d.avail < 1 - 1e-9;
     metrics = [
-      { label: 'Raw storage', value: `${fmtRate(d.raw)} PB (×${d.info.overhead.toFixed(2)}) · ${fmtMoney(d.storage$)}/month`, tone: 'neutral', hint: 'raw = logical × (k + m) / k; $4 per raw TB-month' },
+      { label: 'Raw storage', value: `${fmtRate(d.raw)} PB (×${d.info.overhead.toFixed(2)}) · ${fmtMoney(d.storage$)}/month`, tone: 'neutral', hint: 'Physical disk space needed after redundancy overhead: logical PB × (k + m) / k (3× for replication, 1.5× for RS(6,3), 1.4× for RS(10,4)), priced at an indicative $4 per raw TB-month.' },
       {
         label: 'AZ loss outcome',
         value: d.failedAZ === 0 ? 'all AZs up' : d.dataLost ? 'data lost' : d.avail === 0 ? '0% readable' : `${(d.avail * 100).toFixed(0)}% readable`,
         tone: d.failedAZ === 0 ? 'ok' : d.dataLost || unread ? 'bad' : d.spare === 0 ? 'warn' : 'ok',
-        hint: 'a stripe is readable while lost fragments ≤ m',
+        hint: 'Whether objects remain readable during the AZ outage: an erasure-coded stripe stays readable only while lost fragments ≤ m (parity count). If an AZ holds > m fragments, those stripes go unreadable.',
       },
       {
         label: 'Remaining tolerance',
         value: d.failedAZ === 0 ? `${d.info.m} fragment(s) per stripe` : d.spare === null ? 'none (unreadable)' : d.spare === 0 ? '0 (next failure loses access)' : `${d.spare} more fragment(s)`,
         tone: d.failedAZ === 0 ? 'ok' : d.spare === null || d.spare === 0 ? 'bad' : d.spare === 1 ? 'warn' : 'ok',
-        hint: 'm − fragments lost',
+        hint: 'How many additional fragments a stripe can lose before becoming unreadable (m − lost fragments). At 0, a single extra drive or host failure anywhere causes unavailability.',
       },
-      { label: 'Degraded reads', value: `${fmtPct(d.degraded)} of reads reconstruct from parity`, tone: d.degraded === 0 ? 'ok' : 'warn', hint: '1 − C(m, x) / C(k + m, x) for x lost fragments' },
-      { label: 'Disk repair', value: `${d.diskRepairTB} TB read · ${fmtDur(d.diskRepairS)}`, tone: loTone(d.diskRepairS, 3600, 43_200), hint: 'repair reads = k × disk size ÷ repair bandwidth' },
+      { label: 'Degraded reads', value: `${fmtPct(d.degraded)} of reads reconstruct from parity`, tone: d.degraded === 0 ? 'ok' : 'warn', hint: 'Share of reads that hit a missing data fragment and must pull k surviving fragments across AZs to reconstruct via parity: 1 − C(m, x) / C(k + m, x) for x lost fragments.' },
+      { label: 'Disk repair', value: `${d.diskRepairTB} TB read · ${fmtDur(d.diskRepairS)}`, tone: loTone(d.diskRepairS, 3600, 43_200), hint: 'Network read volume and time to rebuild one failed drive: erasure coding reads k × disk size across surviving hosts (vs. 1× for replication), divided by cluster repair bandwidth.' },
       {
         label: 'AZ rebuild (permanent)',
         value: !d.permanent ? 'n/a (temporary)' : d.dataLost ? 'n/a (data lost)' : `${fmtDur(d.rebuildS)} · ${fmtMoney(d.crossAZ)} cross-AZ`,
         tone: !d.permanent ? 'warn' : d.dataLost || d.rebuildS > K.TIME_CAP_S ? 'bad' : 'warn',
-        hint: 'reads = logical data; writes = raw × lost fragments ÷ (k + m)',
+        hint: 'Full-zone rebuild cost if the failed AZ never returns: reads equal logical data across surviving AZs and writes reconstruct the lost fragments, billed at inter-AZ transfer rates.',
       },
     ];
   }

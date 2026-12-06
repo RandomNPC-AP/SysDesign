@@ -13,12 +13,12 @@ import type {
 export const criteria: TradeoffCriterion[] = [
   { key: 'role', label: 'Role in a feed' },
   { key: 'fanout', label: 'Fan-out / write primitive' },
-  { key: 'lagSignal', label: 'Backlog / freshness signal', description: 'What you alert on for feed freshness' },
+  { key: 'lagSignal', label: 'Backlog / freshness signal', description: 'Metric you alert on to track feed freshness SLOs' },
   {
     key: 'burstIsolation',
     label: 'Isolates a celebrity burst',
     kind: 'boolean',
-    description: 'Built-in way to stop one producer delaying everyone',
+    description: 'Built-in mechanism to stop one high-fan-out producer delaying everyone else',
   },
   { key: 'trimDelete', label: 'Trim & delete semantics' },
   { key: 'costQuirk', label: 'Cost / limit quirk' },
@@ -45,12 +45,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        SNS fans a post event out to queues (12.5M subscriptions per standard topic, indicative), but per-follower fan-out
-        is still your worker’s loop. SQS fair queues (July 2025) detect a message group with a disproportionate share of
-        in-flight messages and favour quiet groups, so a celebrity’s fan-out pages, tagged with the author as{' '}
-        <code>MessageGroupId</code>, stop inflating dwell time for everyone else. They don’t throttle or drop the noisy
-        group, and on standard queues the group id doesn’t impose ordering. SNS standard topics can pass group ids
-        through.
+        SNS broadcasts a publish event to subscribed queues (12.5M subscriptions per standard topic, indicative), but
+        expanding that event across each follower’s timeline is still your worker’s loop. SQS fair queues (July 2025)
+        detect when one noisy group holds a disproportionate share of in-flight messages and automatically prioritize
+        quiet groups—so tagging a celebrity’s fan-out pages with the author as <code>MessageGroupId</code> stops them
+        from inflating wait time (dwell time) for normal users. Fair queues do not throttle or drop the noisy author, and
+        on standard queues the group id does not enforce strict FIFO ordering. SNS standard topics pass group ids
+        through cleanly.
       </>
     ),
   },
@@ -71,10 +72,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Works as a durable timeline store (pk <code>user_id</code>, sk <code>ts#post_id</code>), but fan-out volume becomes
-        the bill: at ~1M writes/s average, on-demand writes alone are ≈ $1.6M/month. TTL removes expired entries in the
-        background, not on time, so reads must filter by <code>ts</code>. Use it for the durable copy of low-volume feeds
-        or for author timelines, not as the push target at Twitter scale.
+        Works cleanly as a durable timeline table (partition key <code>user_id</code>, sort key <code>ts#post_id</code>),
+        but write-amplification turns directly into cloud spend: at ~1M fan-out writes/s average, on-demand Write
+        Request Units (WRUs) alone cost ≈ $1.6M/month. DynamoDB TTL removes expired rows asynchronously in the
+        background (not at the exact second of expiry), so readers must still filter out old items by <code>ts</code>.
+        Good for low-volume durable feeds or per-author outboxes, not as a Twitter-scale push target.
       </>
     ),
   },
@@ -96,11 +98,13 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The canonical timeline cache. Pipeline <code>ZADD</code> + <code>ZREMRANGEBYRANK</code> per page of followers.
-        Serverless pricing (GB-hours + ECPUs, 100 MB minimum per cache) suits small or spiky caches; tens of TB of steady
-        timelines are much cheaper on reserved nodes. Valkey 8 improved per-key memory efficiency; measure with{' '}
-        <code>MEMORY USAGE</code> rather than trusting rules of thumb. (Caching-axis comparison of this service is in M03;
-        here only data shape, trimming and per-entry cost.)
+        The canonical hot timeline cache. For each batch of followers, workers pipeline <code>ZADD</code> (insert post
+        ID scored by timestamp) plus <code>ZREMRANGEBYRANK</code> (drop entries beyond rank 800) so network round trips
+        are amortized across hundreds of timelines. Serverless billing (GB-hours + Elastic Cache Processing Units, 100 MB
+        minimum) fits small or spiky workloads; tens of TB of steady timelines are much cheaper on reserved node-based
+        clusters. Valkey 8 improved per-key memory efficiency—verify real overhead with <code>MEMORY USAGE</code>{' '}
+        instead of guessing. (Caching-axis behavior like stampedes and invalidation lives in M03; here we focus on data
+        shape, trimming, and per-entry RAM.)
       </>
     ),
   },
@@ -122,9 +126,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        A partitioned log like Kafka. If fan-out pages are keyed by author, a celebrity’s pages pile onto one partition and
-        one consumer; key by follower shard instead. Consumer lag is not a single built-in number per consumer group;
-        derive it from checkpoints vs each partition’s last enqueued sequence number.
+        A partitioned append-only log similar to Kafka. The feed-specific trap is the partition key: if you key fan-out
+        page jobs by <code>author_id</code>, all 40,000 pages of a celebrity’s post serialize onto a single partition and
+        a single consumer thread. Key fan-out pages by follower shard instead so every worker shares the burst. Consumer
+        lag is not emitted as one out-of-the-box gauge per consumer group—compute it by subtracting each partition’s
+        saved checkpoint from its last enqueued sequence number.
       </>
     ),
   },
@@ -146,10 +152,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The post container’s change feed is a clean trigger for fan-out (no dual write from the post service). Gotcha for
-        this chapter: latest-version mode doesn’t emit deletes, so post deletes need a soft-delete flag (then TTL) to reach
-        the fan-out path; all-versions-and-deletes mode exists but requires continuous backup. Every fan-out write costs
-        RUs, which makes push expensive.
+        Subscribing fan-out workers to the post container’s change feed avoids the classic dual-write bug (writing to the
+        DB and separately hoping a queue publish succeeds). Feed-specific gotcha: Cosmos DB’s default latest-version
+        change feed does not emit hard-delete events, so post deletes require writing a soft-delete flag (plus TTL to
+        reclaim storage later) or enabling all-versions-and-deletes mode (which requires continuous backup). Because
+        every timeline write bills Request Units (RUs), pushing into Cosmos DB gets expensive fast at consumer scale.
       </>
     ),
   },
@@ -170,8 +177,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Same data structures and trimming patterns as Valkey. Plan new builds on Managed Redis because Azure Cache for
-        Redis tiers retire (Enterprise March 2027, Basic/Standard/Premium September 2028).
+        Uses the exact same sorted-set (<code>ZADD</code>/<code>ZREMRANGEBYRANK</code>) and list trimming patterns as
+        Valkey. Target Azure Managed Redis for all new feed builds because legacy Azure Cache for Redis tiers retire
+        starting March 2027 (Enterprise) and September 2028 (Basic/Standard/Premium).
       </>
     ),
   },
@@ -192,10 +200,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Alert on <code>oldest_unacked_message_age</code> as the freshness SLO. Avoid ordering keys for fan-out: each key is
-        capped at 1 MBps publish, push subscriptions allow one outstanding message per key, and redelivering one message
-        redelivers every later message for that key. Per-follower ordering isn’t needed because timelines sort by post
-        id/time anyway.
+        Alert on <code>oldest_unacked_message_age</code> as your feed freshness SLO—it measures how old the oldest
+        undelivered fan-out job is. Do not enable ordering keys for fan-out: each ordering key is capped at 1 MBps
+        publish throughput, push subscriptions allow only one in-flight message per key, and retrying a single failed
+        message forces Pub/Sub to redeliver every subsequent message for that key. Strict queue ordering is unnecessary
+        here because timelines sort entries by timestamp or post ID anyway.
       </>
     ),
   },
@@ -217,9 +226,10 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Row = user, cell qualifier = reverse timestamp or post id, with a max-versions or max-age GC policy for trimming.
-        GC is asynchronous, so trimmed or expired cells can still appear: always apply a read filter (limit cells per row,
-        timestamp range). Row and tablet limits were covered in M01.
+        Stores each user’s timeline as one wide row whose column qualifiers are reverse timestamps or post IDs, paired
+        with a max-versions or max-age garbage-collection (GC) policy to cap length. Because Bigtable GC runs
+        asynchronously during compaction, expired or over-limit cells can still come back on reads—always attach a
+        read-time filter (cell limit and timestamp window). Tablet sizing and hot-row limits are covered in M01.
       </>
     ),
   },
@@ -240,8 +250,9 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Same sorted-set and list patterns as Valkey elsewhere. The shard count sits in a fixed range and cluster mode is
-        chosen at creation, so size the timeline fleet for growth up front. Caching-axis behaviour is in M03.
+        Supports the same pipelined sorted-set and list trimming patterns as ElastiCache/self-managed Valkey. Because
+        cluster mode is locked at creation time and shard counts sit within a fixed range, size your timeline fleet for
+        headroom up front rather than planning an in-place switch later. Caching-axis mechanics live in M03.
       </>
     ),
   },
@@ -262,9 +273,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        The usual fan-out backbone (post log → consumers that expand follower lists in pages, Twitter’s “4k destinations at
-        a time”). Consumer lag is the freshness SLO. Queue internals are M05; the feed-specific trap is partition-key
-        choice for fan-out pages.
+        The standard high-throughput fan-out backbone: a post topic feeds workers that slice follower lists into pages
+        (Twitter fanned out ~4k follower destinations per job) and push them to cache shards. Consumer lag directly
+        measures feed freshness. Kafka internals (offsets, rebalancing, retention) belong to M05; the feed-specific
+        mistake is keying fan-out jobs by <code>author_id</code> instead of follower shard, which pins a celebrity burst
+        onto one partition.
       </>
     ),
   },
@@ -286,10 +299,11 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        Sorted sets switch from compact listpack to skiplist+hash above 128 entries or 64-byte members by default,
-        roughly tripling per-entry memory (third-party estimates: ≈ 29 B vs ≈ 136 B per element; measure). Twitter built
-        custom list structures in its Redis fork for this reason. 800-entry timelines × hundreds of millions of users make
-        encoding choice a seven-figure decision.
+        By default, Redis/Valkey stores small sorted sets in a tight byte array (<code>listpack</code>), then converts
+        them into a pointer-heavy <code>skiplist + hash table</code> once they exceed 128 entries or 64-byte members—
+        roughly tripling RAM per entry (third-party benchmarks cite ≈ 29 B vs ≈ 136 B per element; measure on your
+        version). Twitter built custom memory-packed list structures in its Redis fork specifically to avoid this tax.
+        Across hundreds of millions of 800-entry timelines, internal data-structure encoding is a seven-figure decision.
       </>
     ),
   },
@@ -311,10 +325,12 @@ export const options: TradeoffOption[] = [
     },
     notes: (
       <>
-        One partition per user with clustering by time desc is a natural timeline. Trimming with <code>DELETE</code>{' '}
-        creates tombstones that slow reads and eventually abort them; write timeline entries with a TTL and use time-window
-        compaction so expiry drops whole SSTables. Bluesky’s timelines live here and its lossy fan-out (see Real-World
-        Blogs) is about write fan-in to one user’s partition.
+        One partition per user clustered by <code>created_at DESC</code> maps naturally onto a durable timeline, and
+        LSM-tree storage absorbs heavy fan-out writes cheaply. Never trim old entries with explicit <code>DELETE</code>{' '}
+        statements: deletes write tombstone markers that force reads to scan past dead rows until queries abort at{' '}
+        <code>tombstone_failure_threshold</code>. Instead, write timeline entries with a TTL and Time-Window Compaction
+        Strategy (TWCS) so expired time buckets drop whole SSTable files at once. Bluesky runs its timelines here and
+        uses lossy fan-out (see Real-World Blogs) to protect single-user partitions when someone follows 100k+ accounts.
       </>
     ),
   },
@@ -334,23 +350,23 @@ export interface AiRow {
 export const aiRows: AiRow[] = [
   {
     concept: 'Recommendation feeds are pull with a candidate budget',
-    text: '“For You” style feeds generate candidates at read time from several sources (follow graph, embedding ANN retrieval over a vector index, trending), then rank a bounded set (on the order of a thousand candidates). The merge cap and ranking-candidate knobs in this simulator are exactly that budget: more candidates raise relevance and p99 together.',
+    text: '“For You” feeds assemble candidates at read time from several generators (follow graph, approximate nearest-neighbor [ANN] vector search over embeddings, trending posts), then rank a capped pool (roughly 500–2,000 candidates). The merge cap and ranking-candidate sliders in this simulator model that exact budget: wider candidate pools improve relevance while pushing p99 up.',
   },
   {
     concept: 'LLM rankers move cost to the read path',
-    text: 'Using transformer or LLM-based rankers (LinkedIn’s 2026 feed update describes LLM-augmented generative recommenders) multiplies per-candidate cost by orders of magnitude, which pushes designs back toward precomputation: cache scored candidates per user, rank incrementally, or distil to a cheaper model for the online path.',
+    text: 'Scoring candidates with large transformers or LLM rankers (like LinkedIn’s 2026 LLM-augmented generative recommenders) multiplies per-candidate compute by orders of magnitude. That pushes architectures back toward precomputation: cache scored candidate pools per user offline, re-rank incrementally, or distill the heavy LLM into a small, fast student model for the live read path.',
   },
   {
     concept: 'Embedding refresh is fan-out on write',
-    text: 'When a user’s or post’s embedding changes, every precomputed artifact that depends on it (candidate caches, ANN index entries) must be updated: the same push-vs-pull decision, with re-indexing cost instead of timeline writes.',
+    text: 'Whenever a user’s interest vector or a post’s embedding updates, every precomputed artifact derived from it (cached candidate lists, vector index entries) must be refreshed—the exact same push-vs-pull trade-off, paid in re-indexing compute instead of Redis timeline writes.',
   },
   {
     concept: 'RAG retrieval fan-in has the same tail math',
-    text: 'Querying k shards of a vector index and merging top-k results is a pull merge: p99 ≈ μ·(ln k + 4.6), so hedged requests (LinkedIn FollowFeed’s broker sends duplicate requests to replicas) and shard-count limits matter just as much.',
+    text: 'Fanning a retrieval query across k vector-index shards and merging top-k chunks obeys the same max-of-k tail law: p99 ≈ μ·(ln k + 4.6). That is why hedged requests (sending a duplicate read to a backup replica if the first is slow, as LinkedIn FollowFeed’s broker does) and strict shard-count limits are essential for low-latency RAG.',
   },
   {
     concept: 'Agent activity feeds and notifications',
-    text: 'Multi-agent systems that publish events to many subscribers (agent → team dashboards) face the same celebrity problem when one orchestrator emits to thousands of watchers; read-time merge for high-fan-out publishers keeps the write path bounded.',
+    text: 'Multi-agent platforms that broadcast status events from agents to team dashboards hit the same celebrity skew when one orchestrator emits to thousands of watchers; pulling high-fan-out publishers at read time keeps event-pipeline write load bounded.',
   },
 ];
 
@@ -478,17 +494,19 @@ export const flaws: DesignFlaw[] = [
     category: 'Fan-out strategy',
     comment: (
       <>
-        A 60M-follower creator’s post is 60M timeline writes. In a single shared queue every other creator’s post waits
-        behind that burst, so feed freshness for all users degrades to minutes whenever a top creator posts, which is
-        exactly when engagement peaks. Autoscaling on CPU won’t help: fan-out workers are I/O-bound on Redis writes, and new
-        workers arrive after the burst has done its damage.
+        A single post from the 60M-follower creator dumps 60M timeline writes into the queue at once. Because every
+        author shares one FIFO queue, head-of-line blocking traps normal creators’ posts behind that burst—blowing feed
+        freshness out to minutes right when platform traffic peaks. Autoscaling on CPU makes it worse: fan-out workers
+        spend most of their time waiting on Redis network I/O (so CPU stays low while lag skyrockets), and new pods spin
+        up long after the burst has already breached the freshness SLO.
       </>
     ),
     fix: (
       <>
-        Hybrid fan-out: push for accounts below a follower threshold (chosen from the write-vs-read frontier, with
-        hysteresis), pull-and-merge at read time for accounts above it. Isolate large fan-outs in their own lane or a fair
-        queue keyed by author. Alert and scale on queue age (consumer lag), not CPU, and state a freshness SLO.
+        Switch to hybrid fan-out: push accounts below a follower threshold (picked from the write-vs-read frontier with
+        hysteresis so accounts near the cutoff do not flap), and pull-merge accounts above it at read time. Route large
+        remaining fan-outs into a dedicated lane or an author-keyed fair queue (like SQS fair queues). Alert and scale on
+        queue age (consumer lag) against an explicit freshness SLO, not worker CPU.
       </>
     ),
   },
@@ -499,17 +517,20 @@ export const flaws: DesignFlaw[] = [
     category: 'Cache sizing',
     comment: (
       <>
-        180M timelines × 800 × ~1 KB × 3 replicas is ≈ 430 TB of RAM, about 16× an id-only design, and most of it belongs
-        to users who haven’t opened the app in months. Hydrated copies also make every edit, like-count change and delete a
-        re-fan-out to millions of timelines: a deleted post stays visible until that finishes, and counts are always stale.
-        “Never touches the posts database” is bought with the largest line item in the budget.
+        Storing full 1 KB rendered posts for every registered account means 180M timelines × 800 entries × ~1 KB × 3
+        replicas ≈ 430 TB of RAM—roughly 16× more memory than an ID-only design, mostly spent on dormant users who have
+        not opened the app in months. Worse, copying post text and engagement counts into millions of timelines turns
+        every edit, like-count change, or delete into another massive fan-out: deleted text stays visible until that
+        background fan-out catches up, and counts go stale immediately. “Never touches the posts database” ends up being
+        the single biggest bill in the architecture.
       </>
     ),
     fix: (
       <>
-        Store <code>(post_id, author_id)</code> only (≈ 64 B per entry with structure overhead) and hydrate the 20 visible
-        posts with a multiget from a post cache, which also enforces deletes and edits at read time. Cache timelines only
-        for users active in the last N days; rebuild a returning user’s timeline on demand by merging followees.
+        Store thin <code>(post_id, author_id)</code> pointers only (≈ 64 B/entry including structure overhead) and
+        batch-hydrate just the 20 visible posts per page via a multiget from a post cache/store—which also enforces edits
+        and delete tombstones immediately on read. Cache timelines only for users active in the last N days and rebuild a
+        returning dormant user’s timeline once on demand.
       </>
     ),
   },
@@ -520,16 +541,17 @@ export const flaws: DesignFlaw[] = [
     category: 'Read path / API',
     comment: (
       <>
-        Ranking runs again for every page while new posts arrive and scores change, so offset 40 of the second request is
-        not offset 40 of the first: users see duplicates and silently miss posts. Re-scoring 800 items per page multiplies
-        ranking cost by the number of pages scrolled, and deep offsets get slower.
+        Re-ranking the entire timeline on every page turn while new posts arrive and engagement scores shift means row
+        offset 40 on request #2 is a different item than row offset 40 on request #1: users see duplicate posts across
+        pages and silently skip others. Re-scoring 800 items on every scroll also multiplies ranker compute by pages
+        viewed, and deeper offsets waste progressively more work.
       </>
     ),
     fix: (
       <>
-        Rank once per session and return an opaque cursor that encodes the ranked snapshot (or the last seen post id and
-        score) with a short TTL. Use separate “new since cursor” requests for pull-to-refresh so new posts are prepended,
-        not interleaved into pages already seen.
+        Rank candidates once at session start, cache the ordered ID list briefly, and return an opaque cursor token
+        (encoding the snapshot ID or last-seen post ID and score) with a short TTL. Handle pull-to-refresh with a
+        separate “new since top cursor” call so fresh posts prepend cleanly instead of shifting pages already viewed.
       </>
     ),
   },
@@ -540,17 +562,18 @@ export const flaws: DesignFlaw[] = [
     category: 'Trust & safety / propagation',
     comment: (
       <>
-        After a block, the blocked user’s posts remain in the victim’s feed until 800 newer posts push them out, which for a
-        light user can be weeks. That’s a Trust &amp; Safety incident, not a freshness nit. The same pattern leaks posts
-        from accounts a user unfollowed or that went private.
+        Precomputed timelines already contain past posts. If blocking someone only stops future fan-out writes, the
+        blocked account’s existing posts stay visible in the victim’s feed until 800 newer posts push them out—which for
+        a casual user can take weeks. That is a Trust &amp; Safety incident, not a minor freshness delay, and the exact
+        same bug leaks posts after an unfollow or when an account switches to private.
       </>
     ),
     fix: (
       <>
-        Enforce relationships at read time: filter candidates against the reader’s block, mute and follow sets (cached,
-        bloom-filtered) before ranking and hydration. Purge existing entries asynchronously as cleanup, not as the
-        enforcement mechanism. Treat deletes the same way: a tombstone checked at hydration, with fan-out deletion only to
-        reclaim space.
+        Enforce safety and graph rules at read time: filter candidate IDs against the reader’s cached block, mute, and
+        follow sets (using compact sets or Bloom filters) before ranking and hydration. Run async background purges to
+        reclaim cache slots, never as the enforcement boundary. Handle post deletes the same way: check delete
+        tombstones at hydration (0 s exposure) and reclaim timeline slots asynchronously.
       </>
     ),
   },
@@ -620,30 +643,35 @@ export const estimate: EstimationExercise = {
   solution: (
     <ol className="list-decimal space-y-2 pl-4">
       <li>
-        Peak posts: <code>8,000 × 3 = 24,000/s</code>. Pushed edges: <code>1 − 0.15 = 0.85</code>. Cached followers:{' '}
-        <code>× 0.5</code>. Writes: <code>24,000 × 300 × 0.85 × 0.5 = 3,060,000/s</code>.
+        Peak publish rate: <code>8,000 × 3 = 24,000 posts/s</code>. Share pushed (non-celebrity edges):{' '}
+        <code>1 − 0.15 = 0.85</code>. Share of followers with cached timelines: <code>0.5</code>. Total peak fan-out
+        writes: <code>24,000 × 300 × 0.85 × 0.5 = 3,060,000 writes/s</code>.
       </li>
       <li>
-        Workers: <code>3.06M / (8,000 × 0.7) = 546.4</code> → <strong>547</strong>.
+        Effective capacity per worker at 70% utilisation: <code>8,000 × 0.7 = 5,600 writes/s</code>. Workers needed:{' '}
+        <code>3.06M / 5,600 = 546.4</code> → <strong>547</strong>.
       </li>
       <li>
-        Timelines cached: <code>400M × 0.5 = 200M</code>. RAM: <code>200M × 800 × 64 × 3 = 3.072e13 B ≈ 30.7 TB</code>.
+        Active cached timelines: <code>400M × 0.5 = 200M</code>. Thin ID cache RAM across 3 replicas:{' '}
+        <code>200M × 800 × 64 B × 3 = 3.072e13 B ≈ 30.7 TB</code>.
       </li>
       <li>
-        Hydrated: <code>200M × 800 × 1,064 × 3 = 5.107e14 B ≈ 511 TB</code> (≈ 16.6× more).
+        Hydrated cache RAM: <code>200M × 800 × 1,064 B × 3 = 5.107e14 B ≈ 511 TB</code> (≈ 16.6× more RAM).
       </li>
       <li>
-        Celebrity push: active followers <code>120M × 0.5 = 60M</code>. Spare at peak:{' '}
-        <code>547 × 8,000 × 0.3 ≈ 1.31M/s</code>. Time: <code>60M / 1.31M ≈ 46 s</code>, and in a shared FIFO queue every
-        other post waits behind it (<code>60M / 4.38M ≈ 14 s</code> even using the whole fleet).
+        Celebrity push burst: active followers <code>120M × 0.5 = 60M writes</code>. Fleet’s 30% spare capacity at peak:{' '}
+        <code>547 × 8,000 × 0.3 ≈ 1.31M writes/s</code>. Drain time on a separate lane:{' '}
+        <code>60M / 1.31M ≈ 46 s</code>. In a shared FIFO queue, even throwing the whole fleet at it stalls normal posts
+        for <code>60M / 4.38M ≈ 14 s</code>.
       </li>
       <li>
-        Staff sanity check: (a) without the hybrid the 15% celebrity share adds <code>24k × 300 × 0.15 × 0.5 = 540k</code>{' '}
-        writes/s and ~97 more workers, and those writes arrive in bursts rather than smoothly; (b) average fan-out is ≈
-        1.02M writes/s, so a DynamoDB push target would cost ≈ <code>1.02M × 2.592e6 s / 1e6 × $0.625 ≈ $1.65M/month</code>{' '}
-        in writes alone, which is why timelines live in RAM with a durable log to replay from; (c) 30.7 TB at ≈
-        $10/GB-month is ≈ $307k/month, versus ≈ $5.1M for hydrated; (d) at 24k posts/s a 5 s freshness SLO means the queue
-        may never hold more than ≈ <code>5 × 4.38M ≈ 22M</code> writes, which a single pushed mega-post already exceeds.
+        Staff sanity check: (a) without hybrid mode, the 15% celebrity edge share adds{' '}
+        <code>24k × 300 × 0.15 × 0.5 = 540k writes/s</code> (~97 extra workers), and those writes arrive in violent
+        spikes rather than smoothly; (b) average fan-out is ≈ 1.02M writes/s, so pushing directly to on-demand DynamoDB
+        would cost ≈ <code>1.02M × 2.592e6 s / 1e6 × $0.625 ≈ $1.65M/month</code> in writes alone—which is why hot
+        timelines live in RAM backed by a replayable log; (c) 30.7 TB at ≈ $10/GB-month is ≈ $307k/month vs. ≈ $5.1M for
+        hydrated; (d) a 5 s freshness SLO at 4.38M/s fleet capacity allows at most ≈ <code>22M</code> queued writes,
+        which one pushed mega-post immediately triples.
       </li>
     </ol>
   ),
@@ -664,36 +692,36 @@ export const drills: DefendExercise[] = [
         criterion: 'Threshold choice',
         midLevel: '“1M followers, like Twitter.”',
         signal:
-          'Derived from the frontier: fan-out writes/s fall as T drops, read fan-in (1 + celebrity follows per reader) and post-store load rise. Picks the knee using follower skew and read rate, and caps celebrity follows merged per reader.',
+          'Derives T from the write-vs-read frontier: lowering T cuts fan-out writes/s while raising read fan-in (1 cached timeline + pulled celebrity sources) and post-store load. Picks the knee from actual follower skew and read QPS, and sets a per-reader merge cap.',
         redFlag: '“Pull for everyone above 10k followers” with no read-side cost estimate.',
       },
       {
         criterion: 'Transitions',
         midLevel: '—',
         signal:
-          'Hysteresis (e.g. promote at T, demote at 0.5 T); on promotion stop pushing and let entries age out; on demotion backfill recent posts into followers’ timelines lazily or rely on merge until the window fills.',
+          'Uses hysteresis (two cutoffs, e.g. promote to pull at T and demote back to push only at 0.5 T) so accounts hovering near T never flap modes. On promotion, stops pushing and lets old cached entries age out; on demotion, relies on read-time merge until new pushed entries fill the window.',
       },
       {
         criterion: 'Hot keys',
         midLevel: '—',
         signal:
-          'A celebrity’s author timeline becomes a hot read key (R × share of readers following); serve from per-host L1 / replicated cache (M03, M01).',
+          'Recognizes that pulling a celebrity’s author timeline on millions of feed reads creates a hot read key (R × share of readers following that celebrity); serves it from a per-host L1 cache (M03) or replicated keys (M01).',
       },
       {
         criterion: 'Reverse case',
         midLevel: '—',
         signal:
-          'Users who follow very many accounts stress the write side of one timeline partition; Bluesky probabilistically drops fan-out writes for them (lossy timelines) or pulls for them instead.',
+          'Checks the opposite extreme—users who follow 100k+ accounts concentrate write heat onto their own single timeline partition. Notes Bluesky’s lossy timelines (probabilistically dropping writes to extreme-follow timelines) or switching heavy-follow readers to pull.',
       },
       {
         criterion: 'Alternatives to followers as the metric',
         midLevel: '—',
         signal:
-          'Use expected active followers × post rate, not raw follower count; a 10M-follower dormant account is cheap.',
+          'Thresholds on expected active followers × posting rate rather than raw follower count; a dormant 10M-follower account generates zero write bursts.',
       },
     ],
     modelAnswer:
-      'I treat T as a knob on a frontier. Writes/s = posts/s × mean followers × (1 − celebrity edge share) × active fraction, and the read side is 1 + (celebrity follows per reader) parallel pulls plus hydration, whose p99 grows like ln k and whose store load is reads × k. I plot both against T using our follower distribution and choose the knee, usually where pulled sources per read stay in the low tens, and I cap celebrity merges per reader. The metric is active followers × post rate, not raw followers. Accounts move between modes with hysteresis; on promotion we stop pushing and their existing entries age out; on demotion the read merge covers them until pushed entries fill the window. Celebrity author timelines are hot keys, so they sit in a per-host L1 cache. I’d also check the reverse case: a user following 100k accounts makes their own timeline partition hot, which Bluesky handled by deliberately dropping a fraction of fan-out writes to that timeline.',
+      'I treat T as a tunable point on a trade-off frontier, not a fixed constant. Write load is posts/s × mean followers × (1 − celebrity edge share) × active fraction, while read cost is 1 cached timeline plus k parallel celebrity pulls plus hydration—where read p99 grows with ln k and store load scales as reads × k. I plot both curves against T using our real Pareto follower skew and choose the knee where pulled sources per read stay in the low tens, paired with a per-reader cap on celebrity merges. I score accounts by active followers × post rate rather than raw follower count so dormant mega-accounts do not clutter the pull list. When accounts cross T, hysteresis (for example, promote at T, demote at 0.5 T) stops mode flapping: on promotion we stop pushing and let old entries age out; on demotion the read merge covers recent posts until pushed entries fill the cache window. Because a pulled celebrity’s author timeline becomes a hot read key, I serve it from per-host L1 caches (M03) or replicated cache keys (M01). Finally, I check the reverse skew case—users following 100k accounts hammer one timeline partition on write, which you can cap via pull-only mode for that reader or Bluesky-style probabilistic write dropping.',
   },
   {
     id: 'mastery-04-news-feed-freshness-slo',
@@ -706,33 +734,33 @@ export const drills: DefendExercise[] = [
         criterion: 'Diagnosis',
         midLevel: '“Add more workers / autoscale.”',
         signal:
-          'The burst of B writes sits ahead of everyone in a FIFO queue; workers are I/O-bound on cache writes so CPU is the wrong signal. Normal-post lag ≈ B / capacity while the burst drains.',
+          'Identifies FIFO head-of-line blocking: a burst of B writes sits ahead of normal posts in one shared queue, delaying everyone by ≈ B ÷ fleet capacity. Explains why CPU stays at 40%: workers are I/O-bound waiting on pipelined cache writes, not compute-bound.',
       },
       {
         criterion: 'Signal',
         midLevel: '—',
-        signal: 'Freshness SLO = queue age / consumer lag p99 (e.g. ≤ 5 s); scale and page on that.',
+        signal: 'Defines feed freshness as queue age / consumer lag p99 (e.g. ≤ 5 s) and scales/pages on lag instead of CPU.',
       },
       {
         criterion: 'Isolation',
         midLevel: '—',
         signal:
-          'Separate lane or fair queue keyed by author (SQS fair queues, per-author priority), page large fan-outs into chunks, and accept that the celebrity’s own delivery gets slower.',
+          'Breaks large fan-outs into paged chunks and moves them to a dedicated lane or author-keyed fair queue (e.g. SQS fair queues), explicitly trading slower celebrity delivery to protect normal-post freshness.',
       },
       {
         criterion: 'Structural fix',
         midLevel: '—',
-        signal: 'Hybrid: above the threshold, don’t fan out at all; merge at read.',
+        signal: 'Moves to hybrid fan-out: stop pushing accounts above threshold T and merge them at read time, eliminating the queue spike altogether.',
       },
       {
         criterion: 'Data/Infra framing',
         midLevel: '—',
         signal:
-          'It’s a stream job: capacity planning in writes/s with headroom for the largest expected burst, replay from log retention after an outage, poison-message handling.',
+          'Treats fan-out as a streaming pipeline: plans capacity in writes/s with burst headroom, replays from durable log retention after cache outages, and routes malformed jobs to a dead-letter queue.',
       },
     ],
     modelAnswer:
-      'CPU at 40% while freshness alarms fire says the bottleneck isn’t CPU: fan-out workers are I/O-bound on cache writes, and the symptom is a head-of-line block. A top creator’s post is tens of millions of writes ahead of everyone else in one FIFO queue, so normal posts wait roughly burst ÷ fleet capacity. I’d alert and scale on queue age (consumer lag) against a stated SLO, not CPU. Short term, split large fan-outs into pages on their own lane or a fair queue keyed by author, accepting a slower celebrity delivery. The structural fix is hybrid: above a follower threshold we stop fanning out and merge those authors at read time, which removes the burst entirely. Capacity planning is then writes/s with headroom for the largest remaining burst, plus replay from log retention after an outage.',
+      'Low worker CPU (40%) during a freshness outage means the workers are I/O-bound on Redis/Valkey network writes, not CPU-starved, and the queue is suffering from FIFO head-of-line blocking. One post from a top creator dumps tens of millions of writes at the front of the shared queue, so every normal post queued behind it waits roughly burst ÷ fleet capacity seconds. First, I switch alerting and autoscaling from CPU to queue age (consumer lag p99) against an explicit freshness SLO (such as ≤ 5 s). As an immediate mitigation, I page large fan-outs into chunks and isolate them onto a separate priority lane or an author-keyed fair queue, accepting slower celebrity delivery so normal users stay fresh. The structural fix is hybrid fan-out: above a follower threshold T we skip fan-out completely and merge those creators at read time, removing the burst at the source. Long term, I size the pipeline in writes/s with spare headroom for the largest pushed account and keep log retention long enough to replay missed writes after a cache incident.',
   },
   {
     id: 'mastery-04-news-feed-b2b-activity-feed',
@@ -744,36 +772,36 @@ export const drills: DefendExercise[] = [
       {
         criterion: 'Scope',
         midLevel: '“Kafka, Redis timelines and fan-out workers, like Twitter.”',
-        signal: 'Estimates first: follows per user (tens), reads/s (low thousands), event rate; concludes pull in SQL is enough.',
-        redFlag: 'Building Twitter’s architecture for a feed with 2M users.',
+        signal: 'Sizes traffic first: tens of followed actors/projects per user, low thousands of reads/s, modest write rate; concludes SQL fan-out-on-read handles it cleanly.',
+        redFlag: 'Building Twitter’s push-cache architecture for a 2M-user B2B app.',
       },
       {
         criterion: 'Query design',
         midLevel: '—',
         signal:
-          'events(actor_id, created_at DESC) covering index, WHERE actor_id = ANY($followed) ORDER BY created_at DESC LIMIT 20 with keyset pagination; tenant id in every key; read replica if needed.',
+          'Uses a covering index on events(tenant_id, actor_id, created_at DESC), queries WHERE tenant_id = $t AND actor_id = ANY($followed) ORDER BY created_at DESC LIMIT 20 with keyset/cursor pagination (no shifting offsets), and offloads to a read replica if needed.',
       },
       {
         criterion: 'Cost of push',
         midLevel: '—',
         signal:
-          'Pushing means writing per follower and per-tenant storage growth for no latency win at this scale; precompute only for heavy readers if p99 demands it.',
+          'Shows that pushing adds per-follower write amplification and multi-tenant cache complexity for negligible latency gain at this scale; only precomputes for outlier heavy readers if p99 actually degrades.',
       },
       {
         criterion: 'Permissions',
         midLevel: '—',
         signal:
-          'Feed items must respect project ACLs at read time; precomputed timelines would leak access changes (same issue as blocks).',
+          'Enforces project access-control lists (ACLs) directly at read time; notes that precomputed timelines leak revoked project access just like stale blocks in consumer feeds.',
       },
       {
         criterion: 'Exit criteria',
         midLevel: '—',
         signal:
-          'Names the metrics that would trigger a move to push (p99 of the merge query, follows per user > ~500, read QPS) instead of building it now.',
+          'Defines concrete thresholds that would justify revisiting push later (merge query p99 breaching SLO, users following > ~500 entities, or read QPS outgrowing replicas) instead of over-building today.',
       },
     ],
     modelAnswer:
-      'I’d size it first: 2M users following tens of actors each, a few thousand feed reads per second, and a modest event rate. That is a small fan-in, so I’d build fan-out on read in SQL: a covering index on events(actor_id, created_at DESC) and a query of the form WHERE actor_id = ANY(followed) ORDER BY created_at DESC LIMIT 20, with keyset pagination and the tenant id in every key, on a read replica if needed. Permissions are enforced at read time against the project ACLs, which a precomputed timeline would get wrong the moment access changes. Pushing would add per-follower writes and storage for no latency win at this scale. I’d write down the exit criteria that would make me revisit: p99 of the merge query, follows per user above ~500, or read QPS growth, and only then precompute for heavy readers.',
+      'I start with the numbers: 2M B2B users across 40k tenants typically follow tens of coworkers and projects, producing a few thousand feed reads/s and a modest event write rate. Because fan-in is tiny, SQL fan-out-on-read is the right design: create a covering index on events(tenant_id, actor_id, created_at DESC), query WHERE tenant_id = $t AND actor_id = ANY($followed) ORDER BY created_at DESC LIMIT 20, use keyset (cursor) pagination instead of OFFSET, and serve from a read replica once read load grows. Crucially, querying at read time checks project permissions (ACLs) live—precomputing timelines into Redis would leak private project events the moment someone is removed from a team. Pushing would buy extra infrastructure, write amplification, and cache-invalidation bugs with no latency win at this scale. I would document clear exit criteria—such as merge query p99 crossing our latency budget, average follows exceeding ~500, or read QPS saturating replicas—before introducing precomputed timelines for heavy readers.',
   },
 ];
 
